@@ -8,13 +8,15 @@ import { z } from "zod";
 import { getBusinessAssets } from "./business-assets.js";
 import { instagramInsightMetrics } from "./organic-insights.js";
 import { metaCreativeMedia, metaImageFileUrl } from "./creative-media.js";
+import { readProductSetPage } from "./product-set.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { MetaApiException, MetaClient } from "./client.js";
 import { validateQuerySelection } from "./compatibility-rules.js";
 import { planQueries, mergeResults } from "./query-planner.js";
 import { calculateDerivedMetrics, calculateShareMetrics } from "./calculated-metrics.js";
-import { insightDimensionKeys, enrichMetaDimensions } from "./report-dimensions.js";
+import { insightDimensionKeys, enrichMetaDimensions, type MetadataSource } from "./report-dimensions.js";
 import { formatMcpToolError } from "../../core/errors.js";
+import { logger } from "../../core/logger.js";
 import type { MetaConfig } from "../../config/types.js";
 import { registerMetaBroadReadTools } from "./broad-read.js";
 
@@ -26,6 +28,11 @@ const statusFilterSchema = z
   .optional()
   .describe("Filter by native effective_status, not configured status. PAUSED excludes IN_PROCESS, CAMPAIGN_PAUSED and ADSET_PAUSED. Omit for post-creation verification and inspect both returned status fields.");
 const limitSchema = z.number().int().min(1).max(500).prefault(100);
+/** Every ad effective_status (dimension-catalog.ts, ad.effective_status), archived and deleted included. */
+const AD_STATUSES = ["ACTIVE", "PAUSED", "DELETED", "ARCHIVED", "CAMPAIGN_PAUSED", "ADSET_PAUSED", "IN_PROCESS", "WITH_ISSUES", "PENDING_REVIEW", "DISAPPROVED", "PENDING_BILLING_INFO", "PREAPPROVED"] as const;
+/** Pages of the account's pixels read in one call when the caller does not page by hand. */
+const PIXEL_PAGES = 5;
+const ACTIVITY_PAGE = 100;
 const cursorSchema = z.string().optional().describe("Pagination cursor from previous response");
 const productBreakdownSchema = z.enum([
   "product_id",
@@ -159,6 +166,40 @@ function redactSensitive(value: unknown): unknown {
   return value;
 }
 
+export const INSIGHTS_CONCURRENCY = 3;
+
+async function settledInOrder<T>(work: Promise<T>[]): Promise<T[]> {
+  const settled = await Promise.allSettled(work);
+  const failed = settled.find((result) => result.status === "rejected");
+  if (failed) throw (failed as PromiseRejectedResult).reason;
+  return settled.map((result) => (result as PromiseFulfilledResult<T>).value);
+}
+
+function insightsSlots(limit = INSIGHTS_CONCURRENCY) {
+  let active = 0;
+  let failure: { error: unknown } | null = null;
+  const waiting: (() => void)[] = [];
+  return <T>(task: () => Promise<T>): Promise<T> => new Promise<T>((resolve, reject) => {
+    const run = () => {
+      if (failure) {
+        reject(failure.error);
+        waiting.shift()?.();
+        return;
+      }
+      active++;
+      Promise.resolve().then(task).then(resolve, (error) => {
+        failure ??= { error };
+        reject(error);
+      }).finally(() => {
+        active--;
+        waiting.shift()?.();
+      });
+    };
+    if (active < limit) run();
+    else waiting.push(run);
+  });
+}
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(redactSensitive(withAgentResponseContract(data)), null, 2) }] };
 }
@@ -222,6 +263,22 @@ async function fetchGraph(
   }
 }
 
+/**
+ * Results read on each objective itself (GET /{ad_study_objective_id}?fields=results), the node Meta documents them on,
+ * when the study's objectives edge returned them without. Each objective says where its results came from.
+ */
+async function withObjectiveResults(client: MetaClient, objectives: Record<string, unknown>[], warnings: MetaWarning[]) {
+  const out: Record<string, unknown>[] = [];
+  for (const objective of objectives) {
+    const id = typeof objective.id === "string" ? objective.id : undefined;
+    if (!id || objective.results !== undefined) { out.push(objective.results !== undefined ? { ...objective, results_source: "study_objectives" } : objective); continue; }
+    const node = await fetchGraph(client, `ad_study_objective:${id}`, graphUrl(client, `/${id}`, { fields: "id,last_updated_results,results" }), warnings,
+      "Meta did not return this objective's results to this connection.");
+    out.push(node && node.results !== undefined ? { ...objective, results: node.results, results_source: "objective" } : { ...objective, results_source: "unavailable" });
+  }
+  return out;
+}
+
 async function fetchGraphWithFallback(
   client: MetaClient,
   area: string,
@@ -248,16 +305,17 @@ async function fetchGraphWithFallback(
 }
 
 function pageClientResolver(client: MetaClient, warnings: MetaWarning[]) {
-  const pageClients = new Map<string, MetaClient | null>();
-  const pageClientFor = async (id: string): Promise<MetaClient | null> => {
-    if (!pageClients.has(id)) {
+  // Promises, so that concurrent reads of one Page ask for its token once.
+  const pageClients = new Map<string, Promise<MetaClient | null>>();
+  const pageClientFor = (id: string): Promise<MetaClient | null> => {
+    if (!pageClients.has(id)) pageClients.set(id, (async () => {
       const result = await fetchGraph(client, "organic_page_token", graphUrl(client, `/${encodeURIComponent(id)}`, {fields: "access_token"}), warnings,
         "Grant pages_show_list/pages_read_engagement and access to this Page, then reconnect Meta if necessary.");
       const token = typeof result?.access_token === "string" ? result.access_token : undefined;
-      pageClients.set(id, token ? new MetaClient(token, client.apiVersion) : null);
       if (result && !token) warnings.push({area: "organic_page_token", message: "Meta did not return a Page access token.", suggestion: "Verify this user's Page tasks and reconnect Meta. No user token is substituted for a Page token."});
-    }
-    return pageClients.get(id) ?? null;
+      return token ? new MetaClient(token, client.apiVersion) : null;
+    })());
+    return pageClients.get(id)!;
   };
   return pageClientFor;
 }
@@ -373,6 +431,17 @@ function normalizeInstagramAccount(
     source,
     ...context,
   };
+}
+
+/** Node reads that resolve media: older ads missing from the account inventory, then videos (cover and source). */
+const HISTORICAL_AD_LOOKUPS = 24;
+const VIDEO_LOOKUPS = 30;
+const VIDEO_SOURCE_LOOKUPS = 10;
+/** Runs `task` over `items`, `size` at a time, keeping each item's index. */
+async function inGroups<T>(items: T[], size: number, task: (item: T, index: number) => Promise<void>): Promise<void> {
+  for (let start = 0; start < items.length; start += size) {
+    await Promise.all(items.slice(start, start + size).map((item, offset) => task(item, start + offset)));
+  }
 }
 
 function firstString(...values: unknown[]): string | undefined {
@@ -719,7 +788,57 @@ function interpretConfidence(confidence: number | undefined): Record<string, unk
   };
 }
 
-function interpretStudyObjective(objective: Record<string, unknown>): Record<string, unknown> {
+function withoutResults(objective: Record<string, unknown>): Record<string, unknown> {
+  const rest = { ...objective };
+  delete rest.results;
+  return rest;
+}
+
+/** Meta sends a Lift objective's results as one JSON string per cell. */
+function liftCells(results: unknown): Record<string, unknown>[] {
+  return (Array.isArray(results) ? results : []).flatMap((r) => {
+    if (isRecord(r)) return [r];
+    if (typeof r !== "string") return [];
+    try { const parsed: unknown = JSON.parse(r); return isRecord(parsed) ? [parsed] : []; } catch { return []; }
+  }).filter((r) => r.cell_id !== undefined);
+}
+const liftNumber = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const percent = (v: number | undefined) => (v === undefined ? undefined : Math.round(v * 10000) / 100);
+/**
+ * One reading per cell: incremental conversions and sales with their interval, confidence (in %), cost per incremental
+ * conversion and incremental ROAS, and its rank among the cells of a multi-cell study.
+ */
+function liftReading(r: Record<string, unknown>, cellNames: Map<string, string>) {
+  const conversionsConfidence = percent(liftNumber(r.conversions_confidence)), salesConfidence = percent(liftNumber(r.sales_confidence));
+  const test = liftNumber(r.conversions_test), incremental = liftNumber(r.conversions_incremental);
+  const lift = test !== undefined && incremental !== undefined && test - incremental > 0 ? Math.round((incremental / (test - incremental)) * 10000) / 100 : undefined;
+  return {
+    cell_id: String(r.cell_id), cell_name: cellNames.get(String(r.cell_id)),
+    spend: liftNumber(r.spend), impressions: liftNumber(r.impressions), population_reached: liftNumber(r.population_reached),
+    conversions_test: test, conversions_control_scaled: liftNumber(r.conversions_control_scaled),
+    incremental_conversions: incremental, incremental_conversions_interval: [liftNumber(r.conversions_incremental_lower), liftNumber(r.conversions_incremental_upper)],
+    lift_percentage: lift, incremental_share_percentage: percent(liftNumber(r.conversions_incremental_share)),
+    cost_per_incremental_conversion: liftNumber(r.conversions_CPiC), conversions_confidence: conversionsConfidence,
+    incremental_sales: liftNumber(r.sales_incremental), incremental_sales_interval: [liftNumber(r.sales_incremental_lower), liftNumber(r.sales_incremental_upper)],
+    incremental_roas: liftNumber(r.sales_ROAS), sales_confidence: salesConfidence,
+    multicell_rank: liftNumber(r.conversions_multicell_rank),
+    confidence_read: interpretConfidence(conversionsConfidence),
+  };
+}
+
+function interpretStudyObjective(objective: Record<string, unknown>, cellNames = new Map<string, string>()): Record<string, unknown> {
+  const cells = liftCells(objective.results);
+  if (cells.length) {
+    const rest = withoutResults(objective);
+    return {
+      ...rest,
+      results_by_cell: cells,
+      interpretation: {
+        cells: cells.map((r) => liftReading(r, cellNames)),
+        guardrail: "Do not declare a winner below 90% confidence; use inconclusive or directional language and consider extending or redesigning the test. In a multi-cell study, compare cells with multicell_rank and their own confidence.",
+      },
+    };
+  }
   const confidence = findNumberDeep(objective, [
     "confidence",
     "confidence_level",
@@ -1193,23 +1312,35 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
   // ── P0/P1. meta_get_pixels ────────────────────────────────────────
   server.tool(
     "meta_get_pixels",
-    "List pixels and datasets from an ad account or Business Manager when accessible, returning actionable warnings for permission-limited edges.",
+    "List pixels (Meta datasets) from an ad account and from the Business that owns or shares them, when accessible. Each pixel names where it was found, coverage says whether each list is complete, and warnings explain permission-limited edges.",
     {
-      adAccountId: adAccountIdSchema.optional().describe("Ad account ID for /adspixels and offline conversion datasets."),
-      businessId: z.string().optional().describe("Business Manager ID for owned/client pixels and datasets."),
-      includeDatasets: z.boolean().prefault(true).describe("Also attempt dataset/offline conversion dataset edges."),
+      adAccountId: adAccountIdSchema.optional().describe("Ad account ID for /adspixels. Up to five pages are read when no cursor is passed."),
+      businessId: z.string().optional().describe("Business Manager ID for owned and client pixels. Found from the ad account when omitted and includeDatasets is true."),
+      includeDatasets: z.boolean().prefault(true).describe("Also list the pixels the ad account's Business owns or shares, resolving that Business from the ad account when businessId is omitted."),
       limit: z.number().int().min(1).max(200).prefault(100),
       cursor: cursorSchema,
     },
     async ({ adAccountId, businessId, includeDatasets, limit, cursor }) => {
       const warnings: MetaWarning[] = [];
+      // One page read with no next page: a failed edge (null) is never whole.
+      const isWhole = (r: Record<string, unknown> | null) => r !== null && !(isRecord(r.paging) && (r.paging as Record<string, unknown>).next);
       const pixelsById = new Map<string, Record<string, unknown>>();
-      const datasetsById = new Map<string, Record<string, unknown>>();
-      const pixelFields = "id,name,last_fired_time,creation_time,owner_ad_account,business";
-      const pixelFallbackFields = "id,name,last_fired_time,creation_time";
-      const datasetFields = "id,name,description,creation_time,updated_time";
-      const datasetFallbackFields = "id,name";
+      // Asking /adspixels for owner_ad_account or business made Meta silently drop the pixels whose owner the
+      // token cannot read. Only plain fields are asked.
+      const pixelFields = "id,name,last_fired_time,creation_time";
+      const pixelFallbackFields = "id,name";
+      // Each pixel says where it was found: the ad account, or a Business that owns or shares it.
+      const addPixels = (items: Record<string, unknown>[], source: string) => {
+        for (const item of items) {
+          const id = typeof item.id === "string" ? item.id : undefined;
+          if (!id) continue;
+          const before = pixelsById.get(id) ?? {};
+          const sources = Array.isArray(before.sources) ? before.sources as string[] : [];
+          pixelsById.set(id, { ...before, ...item, sources: sources.includes(source) ? sources : [...sources, source] });
+        }
+      };
       const paging: Record<string, unknown> = {};
+      const coverage: Record<string, unknown> = {};
 
       if (!adAccountId && !businessId) {
         warnings.push({
@@ -1220,6 +1351,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
       }
 
       if (adAccountId) {
+        const warnedBefore = warnings.length;
         const pixels = await fetchGraphWithFallback(
           client,
           "ad_account_pixels",
@@ -1236,32 +1368,56 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
           warnings,
           "Grant ads_read and ensure the token has access to the ad account's pixel assets.",
         );
-        addById(pixelsById, dataArray(pixels));
+        addPixels(dataArray(pixels), "ad_account");
         paging.ad_account_pixels = pagingInfo(pixels);
+        // The next pages, when the caller did not page by hand: a partial list is never returned silently.
+        // The next pages ask for the field set that answered the first (the minimal one when the rich one was refused).
+        const pageFields = warnings.length > warnedBefore ? pixelFallbackFields : pixelFields;
+        let page = pixels, pagesRead = pixels ? 1 : 0, failed = !pixels;
+        const nextAfter = (r: Record<string, unknown> | null) => {
+          const p = isRecord(r?.paging) ? r!.paging as Record<string, unknown> : {};
+          const after = isRecord(p.cursors) ? (p.cursors as Record<string, unknown>).after : undefined;
+          return p.next && typeof after === "string" ? after : undefined;
+        };
+        while (!cursor && page && nextAfter(page) && pagesRead < PIXEL_PAGES) {
+          page = await fetchGraph(client, "ad_account_pixels", graphUrl(client, `/${formatAdAccountId(adAccountId)}/adspixels`, { fields: pageFields, limit, after: nextAfter(page) }), warnings,
+            "Grant ads_read and ensure the token has access to the ad account's pixel assets.");
+          if (!page) { failed = true; break; }
+          pagesRead++;
+          addPixels(dataArray(page), "ad_account");
+          paging.ad_account_pixels = pagingInfo(page);
+        }
+        // A page that failed leaves the list partial (its error is in warnings), never complete.
+        const complete = !failed && !nextAfter(page);
+        coverage.ad_account_pixels = { pages_read: pagesRead, complete };
+        if (!complete && !failed) warnings.push({ area: "pixels", message: `More pixels than ${pagesRead} page(s) of ${limit}: the list is partial.`, suggestion: "Page on with paging.ad_account_pixels.cursors.after." });
 
-        if (includeDatasets) {
-          const datasets = await fetchGraphWithFallback(
-            client,
-            "ad_account_offline_conversion_data_sets",
-            graphUrl(client, `/${formatAdAccountId(adAccountId)}/offline_conversion_data_sets`, {
-              fields: datasetFields,
-              limit,
-              after: cursor,
-            }),
-            graphUrl(client, `/${formatAdAccountId(adAccountId)}/offline_conversion_data_sets`, {
-              fields: datasetFallbackFields,
-              limit,
-              after: cursor,
-            }),
-            warnings,
-            "Offline datasets may require business-level asset access; try businessId if this edge is unavailable.",
-          );
-          addById(datasetsById, dataArray(datasets));
-          paging.ad_account_offline_conversion_data_sets = pagingInfo(datasets);
+        // Meta removed the ad account offline_conversion_data_sets edge: an account
+        // pixel is its dataset, and Business datasets are read with businessId below.
+      }
+
+      // /adspixels returns only the pixels the ad account owns. The datasets its Business owns or
+      // shares are read from the Business edges, found from the ad account when no businessId is given.
+      let business = businessId;
+      if (adAccountId && !businessId && includeDatasets) {
+        const quiet: MetaWarning[] = [];
+        const node = await fetchGraph(client, "ad_account_business", graphUrl(client, `/${formatAdAccountId(adAccountId)}`, { fields: "business{id,name}" }), quiet, "");
+        const found = isRecord(node?.business) ? (node!.business as Record<string, unknown>).id : undefined;
+        if (typeof found === "string" && found) {
+          business = found;
+          coverage.business = { id: found, resolved_from: "ad_account" };
+        } else {
+          coverage.business = { id: null, resolved_from: "ad_account" };
+          warnings.push({
+            area: "datasets",
+            message: quiet.length ? "The ad account's Business could not be read: only the pixels the ad account owns are listed." : "The ad account has no owning Business: only the pixels it owns are listed.",
+            suggestion: "Pass businessId to also list the datasets a Business owns or shares with this account.",
+          });
         }
       }
 
-      if (businessId) {
+      if (business) {
+        const businessId = business;
         const [ownedPixels, clientPixels] = await Promise.all([
           fetchGraphWithFallback(
             client,
@@ -1280,44 +1436,21 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
             "Client pixel access may require partner permissions in Business Manager.",
           ),
         ]);
-        addById(pixelsById, dataArray(ownedPixels));
-        addById(pixelsById, dataArray(clientPixels));
+        addPixels(dataArray(ownedPixels), "business_owned");
+        addPixels(dataArray(clientPixels), "business_client");
         paging.business_owned_pixels = pagingInfo(ownedPixels);
         paging.business_client_pixels = pagingInfo(clientPixels);
 
-        if (includeDatasets) {
-          const [ownedDatasets, clientDatasets] = await Promise.all([
-            fetchGraphWithFallback(
-              client,
-              "business_owned_data_sets",
-              graphUrl(client, `/${businessId}/owned_data_sets`, { fields: datasetFields, limit, after: cursor }),
-              graphUrl(client, `/${businessId}/owned_data_sets`, { fields: datasetFallbackFields, limit, after: cursor }),
-              warnings,
-              "Dataset edges vary by Meta account setup; verify Business Manager asset permissions.",
-            ),
-            fetchGraphWithFallback(
-              client,
-              "business_client_data_sets",
-              graphUrl(client, `/${businessId}/client_data_sets`, { fields: datasetFields, limit, after: cursor }),
-              graphUrl(client, `/${businessId}/client_data_sets`, { fields: datasetFallbackFields, limit, after: cursor }),
-              warnings,
-              "Client dataset access may require partner permissions or may not be available for this business.",
-            ),
-          ]);
-          addById(datasetsById, dataArray(ownedDatasets));
-          addById(datasetsById, dataArray(clientDatasets));
-          paging.business_owned_data_sets = pagingInfo(ownedDatasets);
-          paging.business_client_data_sets = pagingInfo(clientDatasets);
-        }
+        coverage.business_pixels = { complete: [ownedPixels, clientPixels].every(isWhole) };
       }
 
       return ok({
         pixels: [...pixelsById.values()],
-        datasets: [...datasetsById.values()],
+        coverage,
         counts: {
           pixels: pixelsById.size,
-          datasets: datasetsById.size,
         },
+        note: "On Meta a dataset and a pixel are one object: the Business datasets are the pixels listed with source business_owned or business_client.",
         paging,
         warnings,
       });
@@ -1327,31 +1460,49 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
   // ── P0/P1. meta_get_ad_activity ───────────────────────────────────
   server.tool(
     "meta_get_ad_activity",
-    "Read ad account activity logs from /{ad_account_id}/activities with object, event, actor, timestamp, and extra_data fields.",
+    "Read ad account activity logs from /{ad_account_id}/activities with object, object type, event, actor, application, timestamp in the account time zone, and extra_data fields. Pages of 100 are read up to limit.",
     {
       adAccountId: adAccountIdSchema,
       since: z.string().optional().describe("Optional start time accepted by Graph API, usually YYYY-MM-DD or Unix seconds."),
-      until: z.string().optional().describe("Optional end time accepted by Graph API, usually YYYY-MM-DD or Unix seconds."),
+      until: z.string().optional().describe("Optional end time accepted by Graph API, usually YYYY-MM-DD or Unix seconds. A YYYY-MM-DD day is included."),
       limit: z.number().int().min(1).max(500).prefault(100),
       cursor: cursorSchema,
     },
     async ({ adAccountId, since, until, limit, cursor }) => {
       const warnings: MetaWarning[] = [];
-      const fields = "object_id,object_name,event_type,translated_event_type,event_time,actor_id,actor_name,extra_data";
-      const result = await fetchGraph(
-        client,
-        "ad_activity",
-        graphUrl(client, `/${formatAdAccountId(adAccountId)}/activities`, {
-          fields,
-          since,
-          until,
-          limit,
-          after: cursor,
-        }),
-        warnings,
-        "Grant ads_read and confirm the token user can view activity history for this ad account.",
-      );
-      const activities = dataArray(result).map((activity) => ({
+      // AdActivity fields (marketing-api/reference/ad-activity): object_type says the level when the event type does not,
+      // date_time_in_timezone is the time in the ad account's zone, application_name the app the change went through.
+      const fields = "object_id,object_name,object_type,event_type,translated_event_type,event_time,date_time_in_timezone,actor_id,actor_name,application_name,extra_data";
+      // Graph reads a bare date as that day's midnight, so until=2026-11-26 dropped the 26th.
+      // A day given as YYYY-MM-DD is included: the request ends at the next midnight.
+      const day = until && /^\d{4}-\d{2}-\d{2}$/.test(until) ? new Date(`${until}T00:00:00Z`) : null;
+      const untilSent = day && !Number.isNaN(day.getTime()) ? new Date(day.getTime() + 86_400_000).toISOString().slice(0, 10) : until;
+      // Graph fails on large activity pages with extra_data (500 asked on a busy account: no answer),
+      // so pages of 100 at most are read one after the other until the requested limit.
+      const pageSize = Math.min(limit, ACTIVITY_PAGE);
+      const rows: Record<string, unknown>[] = [];
+      let result: Record<string, unknown> | null = null;
+      let after = cursor;
+      do {
+        result = await fetchGraph(
+          client,
+          "ad_activity",
+          graphUrl(client, `/${formatAdAccountId(adAccountId)}/activities`, {
+            fields,
+            since,
+            until: untilSent,
+            limit: Math.min(pageSize, limit - rows.length),
+            after,
+          }),
+          warnings,
+          "Grant ads_read and confirm the token user can view activity history for this ad account.",
+        );
+        rows.push(...dataArray(result));
+        const p = isRecord(result?.paging) ? result!.paging as Record<string, unknown> : {};
+        const next = isRecord(p.cursors) ? (p.cursors as Record<string, unknown>).after : undefined;
+        after = p.next && typeof next === "string" && next !== after ? next : undefined;
+      } while (result && after && rows.length < limit);
+      const activities = rows.map((activity) => ({
         ...activity,
         actor: {
           id: activity.actor_id,
@@ -1362,6 +1513,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
       return ok({
         activities,
         count: activities.length,
+        ...(untilSent !== until ? { range: { since: since ?? null, until, until_included: true, until_sent: untilSent } } : {}),
         paging: pagingInfo(result),
         warnings,
       });
@@ -1384,6 +1536,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
     async ({ adAccountId, level, effectiveStatusFilter, datePreset, timeRange, limit, cursor }) => {
       const warnings: MetaWarning[] = [];
       const diagnostics: Record<string, unknown> = {};
+      const fieldSets: Record<string, string> = {};
       const simpleInsights: Record<string, unknown> = {};
       const paging: Record<string, unknown> = {};
       const selectedLevels = level === "all" ? ["campaign", "adset", "ad"] as const : [level] as const;
@@ -1395,7 +1548,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
       const richFields = {
         campaign: "id,name,status,effective_status,configured_status,objective,buying_type,issues_info,start_time,stop_time,created_time,updated_time",
         adset: "id,name,status,effective_status,configured_status,campaign_id,optimization_goal,billing_event,issues_info,learning_stage_info,start_time,end_time,daily_budget,lifetime_budget,created_time,updated_time",
-        ad: "id,name,status,effective_status,configured_status,adset_id,campaign_id,issues_info,creative{id,name,thumbnail_url},created_time,updated_time",
+        ad: "id,name,status,effective_status,configured_status,adset_id,campaign_id,issues_info,ad_review_feedback,creative{id,name,thumbnail_url},created_time,updated_time",
       } as const;
       const fallbackFields = {
         campaign: "id,name,status,effective_status,objective,start_time,stop_time",
@@ -1420,6 +1573,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
         const filters = effectiveStatusFilter?.length
           ? JSON.stringify([{ field: "effective_status", operator: "IN", value: effectiveStatusFilter }])
           : undefined;
+        const warned = warnings.length;
         const result = await fetchGraphWithFallback(
           client,
           `delivery_${entityLevel}`,
@@ -1439,7 +1593,12 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
           "Some diagnostic fields are permission/version dependent; minimal status fields are returned when rich fields are unavailable.",
         );
 
-        diagnostics[`${edges[entityLevel]}`] = dataArray(result).map(entityIssueSummary);
+        // Which field set answered: the rich one, or the minimal fallback (its fields are then missing, not empty).
+        fieldSets[edges[entityLevel]] = result === null ? "none" : warnings.length > warned ? "fallback" : "rich";
+        const rich = fieldSets[edges[entityLevel]] === "rich";
+        diagnostics[`${edges[entityLevel]}`] = dataArray(result).map(entityIssueSummary)
+          // Meta leaves an empty review feedback out: read with the rich fields, its absence is none, said as null.
+          .map((entity) => (entityLevel === "ad" && rich ? { ...entity, ad_review_feedback: entity.ad_review_feedback ?? null } : entity));
         paging[edges[entityLevel]] = pagingInfo(result);
 
         try {
@@ -1464,6 +1623,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
         ad_account_id: formatAdAccountId(adAccountId),
         date_range: timeRange ?? { date_preset: datePreset ?? "last_7d" },
         diagnostics,
+        field_sets: fieldSets,
         simple_insights: simpleInsights,
         paging,
         warnings: [
@@ -1471,6 +1631,11 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
             area: "delivery_diagnostics",
             message: "Meta does not expose one stable read-only delivery diagnostics endpoint for every issue type.",
             suggestion: "Use effective_status, issues_info when present, learning_stage_info when present, and insights together to triage delivery.",
+          },
+          {
+            area: "simple_insights",
+            message: "simple_insights covers every entity of the level that delivered over the range: it is not filtered to the entities listed in diagnostics (effectiveStatusFilter, cursor).",
+            suggestion: "Join it on the entity id; an entity listed in diagnostics without a simple_insights row did not deliver over the range.",
           },
           ...warnings,
         ],
@@ -1531,13 +1696,16 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
         const missingIds = adIds.filter(id => !merged[id]);
         // Account inventory can omit archived/deleted ads still present in
         // historical insights. Read those exact nodes rather than invent media.
-        for (const id of missingIds.slice(0, 10)) {
+        // Older (archived or deleted) ads are the usual case: read them in the
+        // caller's order (spend first for reports), a few at a time.
+        await inGroups(missingIds.slice(0, HISTORICAL_AD_LOOKUPS), 3, async (id) => {
           const ad = await fetchGraph(client,"historical_ad_creative",graphUrl(client,`/${encodeURIComponent(id)}`,{fields:adFields}),warnings,"Historical ad metadata may no longer be accessible.");
           if (ad && typeof ad.account_id === "string" && formatAdAccountId(ad.account_id) === formatAdAccountId(adAccountId!)) merged[id] = ad;
           else if (ad) warnings.push({area:"creative_assets",message:`Ad ${id} was excluded because its owning account could not be verified against the requested account.`,suggestion:"Use an ad from the selected account."});
-        }
-        if (missingIds.length > 10) warnings.push({area:"creative_assets",message:"Historical ad fallback limited to 10 missing ads.",suggestion:"Narrow the ad selection to resolve additional historical ads."});
-        result = merged;
+        });
+        if (missingIds.length > HISTORICAL_AD_LOOKUPS) warnings.push({area:"creative_assets",message:`Historical ad fallback limited to ${HISTORICAL_AD_LOOKUPS} missing ads.`,suggestion:"Narrow the ad selection to resolve additional historical ads."});
+        // Keep the caller's order (spend rank): media lookups below are bounded and go first to the first ads.
+        result = Object.fromEntries(adIds.filter(id => merged[id]).map(id => [id, merged[id]]));
         if (adIds.length > idChunkSize) {
           warnings.push({
             area: "creative_assets",
@@ -1585,13 +1753,21 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
       }
       const videoIds = [...new Set(allMedia.map(m => m.video_id).filter((id): id is string => Boolean(id)))];
       const pageClientFor = pageClientResolver(client, warnings);
-      for (const id of videoIds.slice(0, 10)) {
+      // The first ten videos, in the ads' order (spend first for reports), are
+      // read for a playable source and a cover. Beyond them, a video is read only
+      // when it has no cover yet: a flexible ad's videos often carry none in the
+      // spec, and without this read their media had no preview at all. Graph v26
+      // refuses `ids`: one read per video, and the client paces Meta reads.
+      const lacksCover = (id: string) => allMedia.some(m => m.video_id === id && !m.thumbnail_url && !m.image_url);
+      const toRead = videoIds.filter((id, index) => index < VIDEO_SOURCE_LOOKUPS || lacksCover(id)).slice(0, VIDEO_LOOKUPS);
+      await inGroups(toRead, 3, async (id) => {
+        const index = videoIds.indexOf(id);
         const video = await fetchGraph(client, "creative_video", graphUrl(client, `/${encodeURIComponent(id)}`, {fields:"id,picture,source,from"}), warnings,
           "Verify access to the ad video and its owning Page.") ?? {id};
         const owner = assets.find(asset => (asset.media as import("./creative-media.js").MetaMedia[]).some(m => m.video_id === id));
         const pageId = firstString(isRecord(video.from) ? video.from.id : undefined, owner?.page_id,
           typeof owner?.effective_object_story_id === "string" ? owner.effective_object_story_id.split("_")[0] : undefined);
-        if (!video.source && pageId) {
+        if (!video.source && pageId && index < VIDEO_SOURCE_LOOKUPS) {
           const pageClient=await pageClientFor(pageId);
           if (pageClient) {
             const resolved=await fetchGraph(pageClient,"creative_page_video",graphUrl(pageClient,`/${encodeURIComponent(id)}`,{fields:"id,picture,source"}),warnings,"Verify Page content access.");
@@ -1602,9 +1778,19 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
           item.thumbnail_url = firstString(video?.picture, item.thumbnail_url);
           item.source = firstString(video?.source, item.source);
         }
-        if (!video.source) warnings.push({area:"creative_video",message:`No playable source returned for video ${id}. A cover is not evidence of the full video.`,suggestion:"Check the connected profile's access to the owning Page; re-resolve this video before playback or analysis."});
+        if (!video.source && index < VIDEO_SOURCE_LOOKUPS) warnings.push({area:"creative_video",message:`No playable source returned for video ${id}. A cover is not evidence of the full video.`,suggestion:"Check the connected profile's access to the owning Page; re-resolve this video before playback or analysis."});
+      });
+      if (videoIds.length > VIDEO_SOURCE_LOOKUPS) warnings.push({area:"creative_video",message:`Video URL resolution limited to ${VIDEO_SOURCE_LOOKUPS} videos.`,suggestion:"Narrow the ad selection or use meta_get_video_sources to resolve additional videos."});
+      if (videoIds.filter(lacksCover).length > 0 && toRead.length >= VIDEO_LOOKUPS) warnings.push({area:"creative_video",message:`Video cover lookups limited to ${VIDEO_LOOKUPS} videos.`,suggestion:"Narrow the ad selection to resolve additional video covers."});
+      // A single-media creative whose hash or video could not be resolved (older
+      // ads, images from another library) still has Meta's own preview of that
+      // one visual. Never for catalog creatives, whose preview can be a product.
+      for (const asset of assets) {
+        const media = asset.media as import("./creative-media.js").MetaMedia[];
+        const preview = metaImageFileUrl(asset.thumbnail_url);
+        if (preview && asset.creative_format !== "collection" && asset.creative_format !== "catalog_dpa" && media.length === 1
+          && !media[0].image_url && !media[0].thumbnail_url) media[0].thumbnail_url = preview;
       }
-      if (videoIds.length > 10) warnings.push({area:"creative_video",message:"Video URL resolution limited to 10 videos.",suggestion:"Narrow the ad selection or use meta_get_video_sources to resolve additional videos."});
 
       const paging = pagingInfo(result);
       if (paging) {
@@ -1630,7 +1816,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
     "Read detailed custom, saved, and lookalike audiences with pagination and rich fields where permissions allow.",
     {
       adAccountId: adAccountIdSchema.optional().describe("Ad account ID used when listing audiences."),
-      audienceIds: z.array(z.string()).optional().describe("Specific audience IDs to fetch via batch IDs lookup."),
+      audienceIds: z.array(z.string()).optional().describe("Specific audience IDs, each read on its own node (at most 50)."),
       type: z.enum(["all", "custom", "saved", "lookalike"]).prefault("all"),
       limit: limitSchema,
       cursor: cursorSchema,
@@ -1668,15 +1854,17 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
       if (audienceIds && audienceIds.length > 0) {
         const fields = type === "saved" ? savedFields : customFields;
         const fallbackFields = type === "saved" ? savedFallbackFields : customFallbackFields;
-        const result = await fetchGraphWithFallback(
+        // Graph v26 refuses the `ids` batch parameter (100, "deprecated in
+        // v26.0+"): each audience is read by its own node.
+        const results = await Promise.all([...new Set(audienceIds)].slice(0, 50).map(id => fetchGraphWithFallback(
           client,
           "audience_ids",
-          graphUrl(client, "", { ids: audienceIds.join(","), fields }),
-          graphUrl(client, "", { ids: audienceIds.join(","), fields: fallbackFields }),
+          graphUrl(client, `/${encodeURIComponent(id)}`, { fields }),
+          graphUrl(client, `/${encodeURIComponent(id)}`, { fields: fallbackFields }),
           warnings,
           "Some audience detail fields are restricted; minimal audience fields are returned when rich fields fail.",
-        );
-        for (const audience of Object.values(result ?? {}).filter(isRecord)) {
+        )));
+        for (const audience of results.filter(isRecord)) {
           if (audience.subtype === "LOOKALIKE") {
             lookalikeAudiences.push(audience);
           } else if (type === "saved" || audience.targeting) {
@@ -1776,7 +1964,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
     {
       businessId: z.string().optional().describe("Business Manager ID used to discover owned/client product catalogs."),
       catalogId: z.string().optional().describe("Product Catalog ID to read directly."),
-      productIds: z.array(z.string()).max(100).optional().describe("Specific Product Item IDs to fetch via the batch IDs endpoint."),
+      productIds: z.array(z.string()).max(100).optional().describe("Specific Product Item IDs, each read on its own node, five at a time."),
       search: z.string().optional().describe("Client-side substring filter across product id, retailer_id, name, brand, category, type, and custom labels."),
       includeProducts: z.boolean().prefault(true).describe("Fetch product items for discovered/provided catalogs."),
       includeProductSets: z.boolean().prefault(false).describe("Also attempt product_sets edges for catalog context."),
@@ -1831,18 +2019,21 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
       }
 
       if (productIds && productIds.length > 0) {
-        const products = await fetchGraphWithFallback(
-          client,
-          "catalog_product_ids",
-          graphUrl(client, "", { ids: productIds.join(","), fields: productFields }),
-          graphUrl(client, "", { ids: productIds.join(","), fields: productFallbackFields }),
-          warnings,
-          "Product Item reads may require catalog asset access. Verify catalog permissions if rich fields are unavailable.",
-        );
-        for (const product of Object.values(products ?? {}).filter(isRecord)) {
-          const normalized = normalizeProductItem(product, "ids");
-          if (productSearchMatches(normalized, search)) {
-            productsById.set(String(normalized.id ?? normalized.retailer_id), normalized);
+        const ids = [...new Set(productIds)];
+        for (let i = 0; i < ids.length; i += 5) {
+          const batch = await Promise.all(ids.slice(i, i + 5).map((id) => fetchGraphWithFallback(
+            client,
+            `catalog_product:${id}`,
+            graphUrl(client, `/${encodeURIComponent(id)}`, { fields: productFields }),
+            graphUrl(client, `/${encodeURIComponent(id)}`, { fields: productFallbackFields }),
+            warnings,
+            "Product Item reads may require catalog asset access. Verify catalog permissions if rich fields are unavailable.",
+          )));
+          for (const product of batch.filter(isRecord)) {
+            const normalized = normalizeProductItem(product, "ids");
+            if (productSearchMatches(normalized, search)) {
+              productsById.set(String(normalized.id ?? normalized.retailer_id), normalized);
+            }
           }
         }
       }
@@ -1946,6 +2137,33 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
         paging,
         warnings,
       });
+    },
+  );
+
+  server.tool(
+    "meta_get_product_set_products",
+    "Page through the products of one catalog product set, or of a whole catalog, with thumbnail, price, sale price, availability and each product's eligibility for ads (eligible, issues, not approved, pending) with Meta's issue labels. The catalog must be owned by or shared with the Business of the selected ad account. Cursor paging: pass paging.after for the next page. To go back, call again with the after cursor that led to the previous page (none for the first): Meta's before cursor on this edge does not page back.",
+    {
+      adAccountId: adAccountIdSchema,
+      productSetId: z.string().regex(/^\d{1,30}$/).optional().describe("Product set ID. Pass this or catalogId."),
+      catalogId: z.string().regex(/^\d{1,30}$/).optional().describe("Catalog ID, to page through the whole catalog. Pass this or productSetId."),
+      limit: z.number().int().min(1).max(100).prefault(25),
+      after: z.string().max(2000).optional().describe("paging.after from the previous response, for the next page."),
+      before: z.string().max(2000).optional().describe("Meta's before cursor. It does not page back on product set edges; prefer the after cursor that led to the previous page."),
+    },
+    async ({ adAccountId, productSetId, catalogId, limit, after, before }) => {
+      const get = (path: string, params: Record<string, string | number | undefined>) => client.fetchUrl(graphUrl(client, path, params));
+      const args = { adAccountId, productSetId, catalogId, limit, after, before };
+      try {
+        return ok(await readProductSetPage(get, args));
+      } catch (error) {
+        if (!(error instanceof MetaApiException)) return ok({ error: error instanceof Error ? error.message : String(error) });
+        try {
+          return ok({ ...(await readProductSetPage(get, args, true)), warnings: [warningFromError("product_set_products", error, "Issue and image status fields were not returned; eligibility comes from review status only.")] });
+        } catch (fallbackError) {
+          return ok({ error: warningFromError("product_set_products", fallbackError, "Check that this connection can read the catalog.") });
+        }
+      }
     },
   );
 
@@ -2234,7 +2452,9 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
         "observation_end_time",
         "cooldown_start_time",
       ].join(",");
-      const objectiveFields = "id,name,type,is_primary,last_updated_results,results,custom_attributes";
+      // custom_attributes is left out: asked together with results, Meta can refuse the whole read
+      // (code 3, "User must be on whitelist").
+      const objectiveFields = "id,name,type,is_primary,last_updated_results,results";
       const objectiveFallbackFields = "id,name,type,is_primary,last_updated_results";
       const cellFields = "id,name,treatment_percentage,control_percentage,ad_entities_count";
 
@@ -2329,7 +2549,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
         ]);
 
         const cells = dataArray(cellsResult);
-        const objectives = dataArray(objectivesResult);
+        const objectives = await withObjectiveResults(client, dataArray(objectivesResult), warnings);
         const cellEntities: Record<string, unknown> = {};
         if (includeCellEntities) {
           for (const cell of cells) {
@@ -2349,7 +2569,8 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
           }
         }
 
-        const interpretedObjectives = objectives.map(interpretStudyObjective);
+        const cellNames = new Map(cells.map((c) => [String(c.id), String(c.name ?? c.id)]));
+        const interpretedObjectives = objectives.map((o) => interpretStudyObjective(o, cellNames));
         interpretedStudies.push({
           ...study,
           inferred_status: inferStudyStatus(study),
@@ -2601,7 +2822,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
     },
     async ({ adAccountId, statusFilter, limit = 100, cursor }) => {
       try {
-        const fields = "id,name,status,effective_status,objective,daily_budget,lifetime_budget,budget_remaining,bid_strategy,buying_type,start_time,stop_time";
+        const fields = "id,name,status,effective_status,objective,daily_budget,lifetime_budget,budget_remaining,bid_strategy,buying_type,start_time,stop_time,advantage_state_info";
         let url = `https://graph.facebook.com/${client.apiVersion}/${adAccountId}/campaigns?fields=${fields}&limit=${limit}`;
         if (statusFilter) url += `&filtering=[{"field":"effective_status","operator":"IN","value":["${statusFilter}"]}]`;
         if (cursor) url += `&after=${cursor}`;
@@ -2623,10 +2844,13 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
       statusFilter: statusFilterSchema,
       limit: limitSchema,
       cursor: cursorSchema,
+      compact: z.boolean().optional().describe("Only ID, name, status, campaign and budgets, without targeting: much smaller, for long lists."),
     },
-    async ({ adAccountId, campaignId, statusFilter, limit = 100, cursor }) => {
+    async ({ adAccountId, campaignId, statusFilter, limit = 100, cursor, compact }) => {
       try {
-        const fields = "id,name,status,effective_status,campaign_id,daily_budget,lifetime_budget,optimization_goal,billing_event,bid_amount,targeting,start_time,end_time";
+        // Targeting makes each ad set tens of kilobytes: Meta refuses a long list with it ("reduce the amount of data").
+        const fields = compact ? "id,name,status,effective_status,campaign_id,daily_budget,lifetime_budget"
+          : "id,name,status,effective_status,campaign_id,daily_budget,lifetime_budget,optimization_goal,billing_event,bid_strategy,bid_amount,bid_constraints,targeting,start_time,end_time";
         const parent = campaignId ?? adAccountId;
         let url = `https://graph.facebook.com/${client.apiVersion}/${parent}/adsets?fields=${fields}&limit=${limit}`;
         if (statusFilter) url += `&filtering=[{"field":"effective_status","operator":"IN","value":["${statusFilter}"]}]`;
@@ -2654,7 +2878,7 @@ export function registerMetaTools(server: McpServer, config: MetaConfig): void {
     async ({ adAccountId, adsetId, adSetId, statusFilter, limit = 100, cursor }) => {
       try {
         if (adsetId && adSetId && adsetId !== adSetId) throw new Error("adsetId and adSetId must match when both are supplied.");
-        const fields = "id,name,status,effective_status,adset_id,campaign_id,creative{id,name,thumbnail_url,object_story_spec,asset_feed_spec}";
+        const fields = "id,name,status,effective_status,adset_id,campaign_id,created_time,creative{id,name,thumbnail_url,object_story_spec,asset_feed_spec}";
         const parent = adsetId ?? adSetId ?? adAccountId;
         let url = `https://graph.facebook.com/${client.apiVersion}/${parent}/ads?fields=${fields}&limit=${limit}`;
         if (statusFilter) url += `&filtering=[{"field":"effective_status","operator":"IN","value":["${statusFilter}"]}]`;
@@ -2738,18 +2962,34 @@ For purchases, leads or conversion analysis, request actions (and action_values 
         const measurement = {attributionMode, attributionWindows: attributionWindows ? [...new Set(attributionWindows)] : undefined, actionReportTime};
         const sentMeasurement = measurementParams({...plan.requests[0], ...measurement});
         for(const request of plan.requests) Object.assign(request, measurement);
-        // Execute all requests
-        const allResults: Record<string, unknown>[][] = [];
-        for (const request of plan.requests) {
+        const slot = insightsSlots();
+        const totalsPlan = includeAccountTotals && level !== "account" ? planQueries({adAccountId,level:"account",metrics,breakdowns:[],datePreset:(datePreset??"last_30d") as import("./types.js").DatePreset,timeRange,timeIncrement:timeIncrement as import("./types.js").TimeIncrement|undefined,limit}) : null;
+        if (totalsPlan?.errors.length) throw new Error("Cannot produce comparable native account totals: " + totalsPlan.errors.join("; "));
+        let statusFilterRefused: string | false = false;
+        const fetchPlanned = async (request: (typeof plan.requests)[number]) => {
           const filtering = [
             ...(adIds ? [{field:"ad.id",operator:"IN",value:adIds}] : []),
             ...(adsetIds ? [{field:"adset.id",operator:"IN",value:adsetIds}] : []),
             ...(campaignIds ? [{field:"campaign.id",operator:"IN",value:campaignIds}] : []),
             ...(effectiveStatus ? [{field:`${level}.effective_status`,operator:"IN",value:[effectiveStatus]}] : []),
           ];
-          const result = await client.fetchInsights(adAccountId, {...request, ...(filtering.length ? {filtering} : {})});
-          allResults.push(result);
-        }
+          // Ads are read whatever their status. Meta's Insights API: with `filtering`, status filtering
+          // defaults to active objects only (a paused ad read by ID came back without any row), and
+          // /act_<id>/insights?level=ad leaves ARCHIVED and DELETED ads out of its result list unless a
+          // status filter names them (Manage your ad object status). Refused (code 100): read as before, said so.
+          const everyStatus = level === "ad" && !effectiveStatus ? [{field:"ad.effective_status",operator:"IN",value:[...AD_STATUSES]}] : [];
+          const sent = [...filtering, ...everyStatus];
+          const result = await client.fetchInsights(adAccountId, {...request, ...(sent.length ? {filtering: sent} : {})}).catch((error) => {
+            if (!everyStatus.length || !(error instanceof MetaApiException) || error.code !== 100) throw error;
+            logger.warn("meta", `meta_get_insights: Meta refused the ad status filter (${error.message.slice(0, 200)}); read without it.`);
+            statusFilterRefused = error.message.slice(0, 200);
+            return client.fetchInsights(adAccountId, {...request, ...(filtering.length ? {filtering} : {})});
+          });
+          return result;
+        };
+        const allResults: Record<string, unknown>[][] = await settledInOrder(plan.requests.map((request) => slot(() => fetchPlanned(request))));
+        const totalsResults = totalsPlan ? settledInOrder(totalsPlan.requests.map((q) => slot(() => client.fetchInsights(adAccountId, {...q, ...measurement})))) : null;
+        totalsResults?.catch(() => undefined);
 
         // Merge results
         let data = mergeResults(allResults, plan.joinKeys);
@@ -2767,27 +3007,42 @@ For purchases, leads or conversion analysis, request actions (and action_values 
           data = calculateShareMetrics(data as import("./types.js").InsightRow[]);
         }
 
-        data = await enrichMetaDimensions(data, dimensions, level, formatAdAccountId(adAccountId), (path,params) => client.fetchUrl(graphUrl(client,path,params)));
+        const metadataSources: MetadataSource[] = [];
+        data = await enrichMetaDimensions(data, dimensions, level, formatAdAccountId(adAccountId), (path,params) => client.fetchUrl(graphUrl(client,path,params)), metadataSources);
         let accountTotals: Record<string, unknown>[] | null = null;
         let totalsRequestCount = 0;
         if(includeAccountTotals) {
           if(level === "account") accountTotals = data;
-          else {
-            const totalsPlan = planQueries({adAccountId,level:"account",metrics,breakdowns:[],datePreset:(datePreset??"last_30d") as import("./types.js").DatePreset,timeRange,timeIncrement:timeIncrement as import("./types.js").TimeIncrement|undefined,limit});
-            if(totalsPlan.errors.length) throw new Error("Cannot produce comparable native account totals: " + totalsPlan.errors.join("; "));
-            const results:Record<string,unknown>[][]=[];
-            for(const q of totalsPlan.requests){results.push(await client.fetchInsights(adAccountId,{...q,...measurement}));totalsRequestCount++;}
+          else if (totalsPlan && totalsResults) {
+            const results:Record<string,unknown>[][]=await totalsResults;
+            totalsRequestCount = totalsPlan.requests.length;
             accountTotals=mergeResults(results,totalsPlan.joinKeys);
             if(totalsPlan.calculatedMetrics.length)accountTotals=accountTotals.map(row=>({...row,...calculateDerivedMetrics(row as import("./types.js").InsightRow)}));
           }
         }
         const evidence=reportingEvidence(allResults,plan.requests,plan.joinKeys,data);
+        // Ads of every status are asked by this tool itself (no status filter from the caller): say so when Meta refuses that filter.
+        if(statusFilterRefused) evidence.notes.push(`Ads of every status were asked with an ad.effective_status filter added by this tool (no status filter came from the request); Meta refused it (${statusFilterRefused}), so these rows were read without it: paused, archived and deleted ads may be missing from these rows.`);
+        // Fields read from the objects themselves (a second read, as they are now): named per row, never as the insights query's.
+        const limitations: string[] = [];
+        if(metadataSources.length){
+          (evidence as Record<string, unknown>).metadata_sources = metadataSources.map(({absent: _a, returned: _r, id_field: _i, ...m}) => m);
+          evidence.row_provenance = evidence.row_provenance.map((p, i) => {
+            const row = data[i] ?? {};
+            const fields = metadataSources.flatMap((m) => m.fields);
+            const notReturned = metadataSources.filter((m) => m.id_field !== "account_id" && !m.returned.has(String(row[m.id_field]))).flatMap((m) => m.fields);
+            const absent = metadataSources.flatMap((m) => m.absent[String(row[m.id_field])] ?? []);
+            return {...p, metadata_fields: fields, absent_on_object: absent, missing_requested_fields: [...new Set([...p.missing_requested_fields, ...notReturned])]};
+          });
+          limitations.push(`${metadataSources.map((m) => m.fields.join(", ")).join("; ")}: read from the objects themselves (${metadataSources.map((m) => m.source).join(", ")}) at ${metadataSources[0].read_at}, their current configuration, not their state over the period. An object the edge did not return is listed in missing_requested_fields; a field the object does not carry is listed in absent_on_object (Meta leaves empty fields out).`);
+        }
         return ok({
           data,
+          limitations,
           metric_selection: {requested: requestedMetrics, supporting_metrics_added: supportingMetrics},
-          reporting_context: {ad_account_id:adAccountId,level,time_range:timeRange??null,date_preset:timeRange?null:(datePreset??"last_30d"),time_increment:timeIncrement??"all_days",attribution:{mode:attributionMode,requested_windows:attributionWindows??null,resolved_native_windows:null,parameters_sent:sentMeasurement},action_report_time:actionReportTime,ad_ids:adIds??null,breakdowns:breakdowns??[],pagination_exhausted:true},
+          reporting_context: {ad_account_id:adAccountId,level,time_range:timeRange??null,date_preset:timeRange?null:(datePreset??"last_30d"),time_increment:timeIncrement??"all_days",attribution:{mode:attributionMode,requested_windows:attributionWindows??null,resolved_native_windows:null,parameters_sent:sentMeasurement,...(attributionMode==="explicit"?{value_field:"A conversion's value (purchases, leads...) follows each ad set's own attribution setting, not the requested windows; engagement actions (page_engagement, post_engagement, video_view) may count clicks and views together in value. The requested windows are the keys named after them (7d_click, 1d_view...). A click window and a view window do not overlap; 1d_click is inside 7d_click."}:{})},action_report_time:actionReportTime,ad_ids:adIds??null,breakdowns:breakdowns??[],pagination_exhausted:true,limit:{asked:limit??500,applied_as:"page_size",rows_returned:data.length}},
           account_totals: accountTotals,
-          evidence,
+          evidence: Object.fromEntries(Object.entries(evidence).filter(([key]) => key !== "notes")),
           notes: evidence.notes,
           rowCount: data.length,
           debug: {
@@ -2850,7 +3105,7 @@ For purchases, leads or conversion analysis, request actions (and action_values 
     },
     async ({ adAccountId, adIds, limit }) => {
       try {
-        const fields = "id,name,status,creative{id,name,body,title,image_url,image_hash,video_id,thumbnail_url,link_url,object_story_spec,asset_feed_spec,call_to_action_type}";
+        const fields = "id,name,status,creative{id,name,body,title,image_url,image_hash,video_id,thumbnail_url,link_url,url_tags,object_story_spec,asset_feed_spec,call_to_action_type}";
         if (adIds && adIds.length > 0) {
           const ids = [...new Set(adIds)];
           if (ids.length > 500 || ids.some(id => !/^\d+$/.test(id))) {
@@ -2911,7 +3166,9 @@ For purchases, leads or conversion analysis, request actions (and action_values 
       type: z.enum(["custom", "saved", "lookalike"]).optional().describe("Filter by audience type"),
       limit: limitSchema,
     },
-    async ({ adAccountId, type, limit }) => {
+    // Called with raw arguments, the schema default does not apply: an omitted
+    // limit went out as limit=undefined and Meta answered an empty list.
+    async ({ adAccountId, type, limit = 100 }) => {
       try {
         const endpoint = type === "saved" ? "saved_audiences" : "customaudiences";
         const fields = type === "saved"
@@ -2951,11 +3208,19 @@ For purchases, leads or conversion analysis, request actions (and action_values 
     { studyId: z.string().describe("The Ad Study ID") },
     async ({ studyId }) => {
       try {
-        const [cells, objectives] = await Promise.all([
+        const warnings: MetaWarning[] = [];
+        const [cells, listed] = await Promise.all([
           client.getAdStudyCells(studyId),
           client.getAdStudyObjectives(studyId).catch(() => client.getAdStudyObjectivesBasic(studyId)),
         ]);
-        return ok({ studyId, cells, objectives });
+        // Each cell's results decoded from the JSON string Meta sends it as.
+        const objectives = (await withObjectiveResults(client, listed as unknown as Record<string, unknown>[], warnings)).map((o) => {
+          const byCell = liftCells(o.results);
+          if (!byCell.length) return o;
+          const rest = withoutResults(o);
+          return { ...rest, results_by_cell: byCell };
+        });
+        return ok({ studyId, cells, objectives, ...(warnings.length ? { warnings } : {}) });
       } catch (e) {
         return formatMcpToolError(e);
       }

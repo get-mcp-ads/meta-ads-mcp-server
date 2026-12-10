@@ -1050,7 +1050,6 @@ export class MetaClient {
       "is_primary",
       "last_updated_results",
       "results",
-      "custom_attributes",
     ].join(",");
 
     const params: Record<string, string> = { fields, limit: "100" };

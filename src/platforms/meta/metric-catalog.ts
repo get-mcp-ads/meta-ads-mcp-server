@@ -470,6 +470,18 @@ export const METRIC_CATALOG: MetricDefinition[] = [
     incompatibleBreakdowns: NO_HOURLY_BREAKDOWNS,
   },
   {
+    key: "video_views_2s_continuous",
+    name: "2-Second Continuous Video Views",
+    description: "Plays of at least 2 continuous seconds (Insights field video_continuous_2_sec_watched_actions).",
+    category: "video",
+    type: "native",
+    format: "number",
+    apiField: "video_continuous_2_sec_watched_actions",
+    actionType: "video_view",
+    compatibleBreakdowns: [...DEMOGRAPHIC_GEO_BREAKDOWNS, ...PLATFORM_BREAKDOWNS],
+    incompatibleBreakdowns: NO_HOURLY_BREAKDOWNS,
+  },
+  {
     key: "video_views_3s",
     name: "3-Second Video Views",
     description: "Standard video view metric - plays of 3+ seconds or 97% of video if shorter.",
@@ -944,7 +956,7 @@ export const METRIC_CATALOG: MetricDefinition[] = [
   {
     key: "messaging_conversations_started",
     name: "Conversations Started",
-    description: "New Messenger or Instagram Direct conversations started within 7 days.",
+    description: "Conversations people started with the business on Messenger, Instagram Direct or WhatsApp after at least 7 days without messages, attributed to the ads.",
     category: "conversion",
     type: "native",
     format: "number",

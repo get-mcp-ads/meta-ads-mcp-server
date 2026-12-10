@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { formatMcpToolError } from "../../core/errors.js";
 import type { MetaClient } from "./client.js";
+import { AD_PREVIEW_FORMATS, AD_PREVIEW_LABELS, adPreviewFrame, type AdPreviewFormat } from "./ad-preview.js";
 
 type ToolResult = { content: Array<{ type: "text"; text: string }> };
 type SuccessResponder = (data: unknown) => ToolResult;
@@ -314,15 +315,52 @@ export function registerMetaBroadReadTools(
 
   server.tool(
     "meta_get_ad_preview",
-    "Get the read-only preview markup for an existing Meta ad in a requested placement format. The response may contain an iframe body but never creates or edits a creative.",
+    "Read-only preview of an existing Meta ad, or of an ad creative, in one to four placements (Facebook Feed, Instagram Feed, Stories, Reels...). Returns, per placement, the iframe markup Meta renders and its signed preview URL, a page served by Facebook that opens without a login and expires after a short time. Never creates or edits a creative. Use it to check ads created paused before activating them.",
     {
-      adId: graphIdSchema,
-      adFormat: z.string().trim().min(1).max(100).regex(/^[A-Z][A-Z0-9_]*$/).prefault("DESKTOP_FEED_STANDARD"),
+      adId: graphIdSchema.optional().describe("Ad ID to preview. Provide this or creativeId."),
+      creativeId: graphIdSchema.optional().describe("Ad creative ID to preview, when there is no ad yet. Provide this or adId."),
+      adAccountId: z.string().trim().regex(/^(act_)?\d+$/).optional().describe("Optional ad account ID. When given, the ad or creative must belong to it."),
+      adFormat: z.string().trim().min(1).max(100).regex(/^[A-Z][A-Z0-9_]*$/).prefault("DESKTOP_FEED_STANDARD").describe("One Meta ad_format, used when formats is omitted."),
+      formats: z.array(z.enum(AD_PREVIEW_FORMATS)).min(1).max(4).optional().describe("Placements to render, at most four. Overrides adFormat."),
     },
-    async ({ adId, adFormat }) => {
+    async ({ adId, creativeId, adAccountId, adFormat, formats }) => {
       try {
-        const preview = await client.getAdPreview(adId, adFormat);
-        return ok({ adId, adFormat, preview, readOnly: true });
+        if (Boolean(adId) === Boolean(creativeId)) throw new Error("Provide exactly one of adId or creativeId.");
+        const objectId = (adId ?? creativeId)!;
+        const kind = adId ? "ad" : "creative";
+        if (adAccountId) {
+          const account = adAccountId.startsWith("act_") ? adAccountId : `act_${adAccountId}`;
+          const owner = await client.fetchUrl(buildMetaGraphReadUrl(client.apiVersion, objectId, { fields: "id,account_id" }));
+          const ownerAccount = typeof owner.account_id === "string" ? `act_${owner.account_id.replace(/^act_/, "")}` : undefined;
+          if (ownerAccount !== account) throw new Error(`This ${kind} does not belong to ${account}.`);
+        }
+        const requested = [...new Set(formats?.length ? formats : [adFormat])];
+        const previews: Array<Record<string, unknown>> = [];
+        const warnings: Array<{ format: string; message: string }> = [];
+        for (const format of requested) {
+          try {
+            const preview = await client.getAdPreview(objectId, format);
+            const frame = adPreviewFrame(preview.body);
+            if (!preview.body) warnings.push({ format, message: "Meta returned no preview for this placement. Its creative may not support it." });
+            else previews.push({ format, label: AD_PREVIEW_LABELS[format as AdPreviewFormat] ?? format, ...(frame ?? {}), body: preview.body });
+          } catch (error) {
+            if (requested.length === 1) throw error;
+            warnings.push({ format, message: error instanceof Error ? error.message : String(error) });
+          }
+        }
+        return ok({
+          [kind === "ad" ? "adId" : "creativeId"]: objectId,
+          adFormat: requested[0],
+          preview: previews[0] ? { body: previews[0].body } : { body: "" },
+          previews,
+          count: previews.length,
+          warnings,
+          limitations: [
+            "Preview URLs are signed by Meta and expire after a short time: call this tool again for fresh ones, never store them.",
+            "A preview shows the ad as Meta renders it for the placement; delivery can still differ when Advantage+ creative adjusts the ad.",
+          ],
+          readOnly: true,
+        });
       } catch (error) {
         return formatMcpToolError(error);
       }

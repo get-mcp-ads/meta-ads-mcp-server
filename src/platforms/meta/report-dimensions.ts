@@ -43,14 +43,27 @@ function fieldExpansion(paths: string[]): string {
     )
     .join(",");
 }
+/** Where enriched fields came from: a second read of the objects themselves, as they are now (not the period). */
+export type MetadataSource = {
+  fields: string[]; source: string; basis: "current_configuration"; read_at: string;
+  entities_asked: number; entities_returned: number;
+  /** Per entity id: the requested fields the returned object did not carry (Meta leaves empty fields out). */
+  absent: Record<string, string[]>; returned: Set<string>; id_field: string;
+};
+/** A creative story spec that names only its page and Instagram account: an Advantage+ (flexible) creative, its content in asset_feed_spec. */
+const STORY_CONTENT = ["link_data", "video_data", "photo_data", "template_data", "text_data"];
+export const storyHasContent = (spec: unknown) => Boolean(spec && typeof spec === "object" && STORY_CONTENT.some((k) => k in (spec as Row)));
+
 /** Enrich only entities actually returned by account-scoped Insights. One
- * batched, account-scoped edge read per entity group, never one call per row. */
+ * batched, account-scoped edge read per entity group, never one call per row.
+ * `sources` (optional) receives where each group's fields came from. */
 export async function enrichMetaDimensions(
   rows: Row[],
   keys: string[],
   level: InsightsLevel,
   accountId: string,
   read: Read,
+  sources?: MetadataSource[],
 ) {
   const fields = metaDimensions(keys, level).filter(
     (f) => f.isInsightsField === false || accountMetadata.has(f.key),
@@ -84,9 +97,15 @@ export async function enrichMetaDimensions(
         ? "adlabels"
         : f.apiField,
     );
-    const fieldsParam = fieldExpansion(["id", ...paths]);
+    // A story spec asked: its asset feed too, the content of Advantage+ (flexible) creatives whose story spec holds only the page.
+    const story = selected.some((f) => f.key === "creative_object_story_spec");
+    const feedAsked = selected.some((f) => f.key === "creative_asset_feed_spec");
+    const fieldsParam = fieldExpansion(["id", ...paths, ...(story && !feedAsked ? ["creative.asset_feed_spec"] : [])]);
+    const source: MetadataSource = { fields: selected.map((f) => f.key), source: "", basis: "current_configuration", read_at: new Date().toISOString(), entities_asked: 0, entities_returned: 0, absent: {}, returned: new Set(), id_field: `${group}_id` };
+    sources?.push(source);
     if (group === "account") {
       const account = await read(`/${accountId}`, { fields: fieldsParam });
+      Object.assign(source, { source: `/${accountId}`, entities_asked: 1, entities_returned: 1 });
       for (const row of output)
         for (const [i, f] of selected.entries())
           row[f.key] =
@@ -99,6 +118,8 @@ export async function enrichMetaDimensions(
     if (ids.some((id) => !/^\d+$/.test(id)))
       throw new Error(`Missing ${group} identifier for metadata enrichment.`);
     const byId = new Map<string, Row>();
+    const edge = `/${accountId}/${group === "adset" ? "adsets" : group + "s"}`;
+    Object.assign(source, { source: edge, entities_asked: ids.length });
     for (let offset = 0; offset < ids.length; offset += 100) {
       const response = await read(
         `/${accountId}/${group === "adset" ? "adsets" : group + "s"}`,
@@ -120,15 +141,22 @@ export async function enrichMetaDimensions(
         );
       for (const row of response.data) byId.set(String(row.id), row);
     }
-    for (const row of output)
-      for (const [i, f] of selected.entries())
-        row[f.key] =
-          paths[i]
-            .split(".")
-            .reduce(
-              (value, key) => value?.[key],
-              byId.get(String(row[idField])),
-            ) ?? null;
+    source.entities_returned = byId.size;
+    source.returned = new Set(byId.keys());
+    for (const row of output) {
+      const object = byId.get(String(row[idField]));
+      for (const [i, f] of selected.entries()) {
+        const value = paths[i].split(".").reduce((v, key) => v?.[key], object);
+        row[f.key] = value ?? null;
+        // Once per object: several rows (days, breakdowns) share it.
+        const absent = object && (value === undefined || value === null) ? (source.absent[String(row[idField])] ??= []) : null;
+        if (absent && !absent.includes(f.key)) absent.push(f.key);
+      }
+      if (story && object && !storyHasContent(object.creative?.object_story_spec) && object.creative?.asset_feed_spec) {
+        row.creative_content_source = "asset_feed_spec";
+        if (!feedAsked) row.creative_asset_feed_spec = object.creative.asset_feed_spec;
+      }
+    }
   }
   return output;
 }

@@ -31,6 +31,7 @@ const READ_ONLY_TOOLS = [
   "meta_get_audiences",
   "meta_get_audience_details",
   "meta_get_catalog_products",
+  "meta_get_product_set_products",
   "meta_join_product_insights",
   "meta_get_brand_safety_controls",
   "meta_get_ad_studies",

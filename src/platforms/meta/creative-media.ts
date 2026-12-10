@@ -27,7 +27,9 @@ export function metaCreativeMedia(creative: Row): {format: string; media: MetaMe
   const media: MetaMedia[] = [];
   const add = (entry: Row, fallback?: Row) => {
     const video_id = str(entry.video_id);
-    const image_hash = str(entry.image_hash, entry.hash);
+    // A flexible (asset_feed_spec) video names its cover by `thumbnail_hash` only:
+    // the same library hash a video_data cover carries as `image_hash`.
+    const image_hash = str(entry.image_hash, entry.hash, video_id ? entry.thumbnail_hash : undefined);
     const image_url = metaImageFileUrl(entry.image_url, entry.picture, entry.url);
     if (!video_id && !image_hash && !image_url) return;
     media.push({media_id: `${video_id ? 'video' : 'image'}:${video_id ?? image_hash ?? image_url}`,video_id,image_hash,image_url,

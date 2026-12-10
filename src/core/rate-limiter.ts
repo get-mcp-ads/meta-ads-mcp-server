@@ -17,7 +17,7 @@ interface RateLimitConfig {
 }
 
 const PLATFORM_LIMITS: Record<Platform, RateLimitConfig> = {
-  meta: { maxPerSecond: 3, maxPerMinute: 200, maxRetries: 3 },
+  meta: { maxPerSecond: 6, maxPerMinute: 200, maxRetries: 3 },
 };
 
 interface RequestRecord {
@@ -47,28 +47,17 @@ export class RateLimiter {
       record = { timestamps: [] };
       this.records.set(key, record);
     }
-
     const now = Date.now();
-
-    // Clean old timestamps (older than 60s)
-    record.timestamps = record.timestamps.filter((t) => now - t < 60_000);
-
-    // Check per-second limit
-    const lastSecond = record.timestamps.filter((t) => now - t < 1000);
-    if (lastSecond.length >= this.config.maxPerSecond) {
-      const waitMs = 1000 - (now - lastSecond[0]!) + 50;
-      logger.debug(this.platform, `Rate limit: waiting ${waitMs}ms (per-second limit)`);
-      await sleep(waitMs);
+    record.timestamps = record.timestamps.filter((t) => t > now - 60_000);
+    const times = record.timestamps;
+    let at = Math.max(now, times[times.length - 1] ?? now);
+    if (times.length >= this.config.maxPerSecond) at = Math.max(at, times[times.length - this.config.maxPerSecond]! + 1050);
+    if (times.length >= this.config.maxPerMinute) at = Math.max(at, times[times.length - this.config.maxPerMinute]! + 60_100);
+    times.push(at);
+    if (at > now) {
+      logger.debug(this.platform, `Rate limit: waiting ${at - now}ms`);
+      await sleep(at - now);
     }
-
-    // Check per-minute limit
-    if (record.timestamps.length >= this.config.maxPerMinute) {
-      const waitMs = 60_000 - (now - record.timestamps[0]!) + 100;
-      logger.warn(this.platform, `Rate limit: waiting ${waitMs}ms (per-minute limit)`);
-      await sleep(waitMs);
-    }
-
-    record.timestamps.push(Date.now());
   }
 
   /**
