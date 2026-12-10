@@ -2,8 +2,8 @@
   "manifest_version": "0.3",
   "name": "meta-ads-mcp-server",
   "display_name": "Meta Ads by getmcpads",
-  "version": "2.1.2",
-  "description": "Meta Ads MCP server: 42 read tools, 24 opt-in preview-first writes.",
+  "version": "2.2.0",
+  "description": "Meta Ads MCP server: 60 read tools, 56 opt-in preview-first writes.",
   "author": {
     "name": "getmcpads",
     "url": "https://www.getmcpads.com"
@@ -43,7 +43,7 @@
     "meta_enable_writes": {
       "type": "string",
       "title": "Meta Enable Writes",
-      "description": "Set to 1 to expose 24 write tools. Default calls preview; confirm:true applies changes.",
+      "description": "Set to 1 to expose 56 write tools. Default calls preview; confirm:true applies changes.",
       "required": false,
       "sensitive": false,
       "default": "0"

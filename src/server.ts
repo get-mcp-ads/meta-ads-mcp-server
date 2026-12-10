@@ -9,7 +9,7 @@ import type { ServerConfig } from "./config/types.js";
 import { registerMeta } from "./platforms/meta/index.js";
 import { logger } from "./core/logger.js";
 
-export const PACKAGE_VERSION = "2.1.2";
+export const PACKAGE_VERSION = "2.2.0";
 
 /**
  * Create and configure the MCP server.

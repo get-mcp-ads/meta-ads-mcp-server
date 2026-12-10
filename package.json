@@ -1,8 +1,8 @@
 {
   "name": "@getmcpads/meta-ads-mcp-server",
-  "version": "2.1.2",
+  "version": "2.2.0",
   "mcpName": "com.getmcpads/meta-ads",
-  "description": "Meta Ads MCP server: 42 read tools, 24 opt-in preview-first writes.",
+  "description": "Meta Ads MCP server: 60 read tools, 56 opt-in preview-first writes.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",

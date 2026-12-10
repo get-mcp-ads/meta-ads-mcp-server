@@ -22,22 +22,39 @@ Compare campaign performance, inspect delivery and prepare changes from your MCP
 
 The film shows hosted getmcpads with sample data. Its MCP Apps, from creative galleries and alerts to Google Sheets exports and bulk launches, belong to the hosted product. This repository provides the standalone native API tools.
 
-**42 read tools** · **24 write tools**, disabled by default.
+**60 read tools** · **56 write tools**, disabled by default.
 
 Run locally with your own platform credentials and a client that supports stdio MCP, such as Claude Desktop, Claude Code or Cursor. Your requests go directly to the platform. For managed connections, including supported ChatGPT setups, use the hosted option.
 
 ## What's new
 
 <!-- release-history:start -->
-**[v2.1.2: Maintainer metadata update](https://github.com/get-mcp-ads/meta-ads-mcp-server/releases/tag/v2.1.2) · November 8, 2026**
+**[v2.2.0: Gateway sync: writes, catalogs, signals and product sets](https://github.com/get-mcp-ads/meta-ads-mcp-server/releases/tag/v2.2.0) · December 10, 2026**
 
-- List the getmcpads team as maintainer in `package.json`, the README and `SOURCE_SYNC.md`.
-- No change to tools, parameters, descriptions or runtime behaviour.
+- Add `meta_get_product_set_products` (read): pages through the products of a product set or a whole catalog with price, sale price, availability and ad eligibility with Meta's issue labels, after checking that the catalog is owned by or shared with the ad account's Business. The server exposes 60 read tools and 56 write tools.
+- `meta_get_ad_preview` previews an ad or an ad creative (`creativeId`) in one to four placements (`formats`), returns each placement's signed preview URL and size, and checks the owning ad account when `adAccountId` is given. `adId`, `adFormat` and the `preview` field work as before.
+- `meta_get_insights` runs its sub-queries three at a time, asks for ads of every status at ad level when the request sets no status filter (and says so when Meta refuses that filter), names the fields read from the objects themselves in `limitations` and `evidence.metadata_sources`, and explains the value field under explicit attribution windows. A story spec dimension also returns the asset feed of a flexible creative.
+- `meta_get_pixels` asks only plain pixel fields, since owner fields made Meta drop pixels, reads up to five pages, finds the ad account's Business to list the pixels it owns or shares, names where each pixel was found and reports coverage. The offline conversion dataset edge Meta removed is no longer read and the separate `datasets` list is gone: on Meta a dataset is a pixel.
+- `meta_get_ad_activity` reads pages of 100 up to `limit`, includes a `YYYY-MM-DD` end day, and returns the object type, the time in the account time zone and the application name.
+- `meta_get_audience_details` with `audienceIds` and `meta_get_catalog_products` with `productIds` read each object on its own node, since Graph v26 refuses the `ids` parameter. `meta_get_audiences` lists audiences when `limit` is omitted.
+- Lift results that Meta sends as one JSON string per cell are decoded into `results_by_cell` by `meta_get_study_results` and `meta_interpret_experiment_results`, which reads each cell's incremental conversions, lift, confidence, cost per incremental conversion and incremental ROAS. Objective results are read without `custom_attributes`, and on the objective itself when the study edge leaves them out.
+- `meta_get_delivery_diagnostics` returns `ad_review_feedback` at ad level and the field set that answered each level. `meta_get_campaigns` returns `advantage_state_info`, `meta_get_adsets` returns the bid strategy and constraints and accepts `compact`, `meta_get_ads` returns `created_time` and `meta_get_creatives` returns `url_tags`.
+- `meta_get_creative_assets` resolves up to 24 historical ads and 30 video covers in the requested ad order, reads a flexible video's cover from its `thumbnail_hash`, and uses Meta's own preview for a single-media creative whose media could not be resolved.
+- Add the `video_views_2s_continuous` metric. `messaging_conversations_started` now reads as conversations on Messenger, Instagram Direct or WhatsApp started after at least 7 days without messages.
+- Allow six Meta requests per second, with the per-minute cap unchanged, and reserve each request's start time so concurrent requests stay within the budget.
+- Add 32 write tools, each one a preview until `confirm: true`, with ownership read before any change: `meta_update_campaign_schedule`, `meta_copy_campaign`, `meta_copy_ad`, `meta_create_flexible_ad`, `meta_update_flexible_ad`, `meta_create_ad_study`, `meta_add_custom_audience_users`, `meta_create_pixel`, `meta_create_lead_form`, `meta_upload_page_photo`, `meta_create_instant_experience_element`, `meta_create_instant_experience`, `meta_create_page_backed_instagram_account`, `meta_archive_ad`, `meta_delete_campaign`, `meta_delete_adset`, `meta_delete_ad`, `meta_delete_ad_creative`, the catalog tools (`meta_create_catalog`, `meta_update_catalog`, `meta_delete_catalog`, `meta_delete_catalog_items`, `meta_delete_product_set`, `meta_create_product_feed`, `meta_update_product_feed`, `meta_delete_product_feed`, `meta_upload_product_feed`, `meta_create_feed_rule`, `meta_connect_catalog_event_sources`), `meta_update_dataset_settings`, `meta_create_custom_conversion` and `meta_apply_recommendation`, which refuses recommendations that raise spend.
+- Add 17 read tools: `meta_get_instant_experiences`, `meta_get_lead_forms` (never reads leads), `meta_search_locations`, `meta_search_targeting`, `meta_get_opportunity_score`, `meta_get_auction_rankings`, `meta_get_performance_trend`, `meta_detect_anomalies`, `meta_get_advertiser_context`, `meta_get_catalogs`, `meta_get_catalog_diagnostics`, `meta_get_catalog_feeds`, `meta_get_catalog_event_sources`, `meta_get_dataset_details`, `meta_get_dataset_stats`, `meta_get_dataset_quality` and `meta_get_custom_conversions`. Tools that need a Page token resolve it from the connected user and never return it.
+- Write dates take a day (`YYYY-MM-DD`, an end day is included) or a local time, read in the ad account time zone, or ISO 8601 with an offset; the preview shows each converted value. `meta_update_adset_schedule` sets delivery hours (`hours`, day-parting), refused with a daily budget, and `meta_update_campaign_schedule` sets a campaign's dates on each of its ad sets, since Meta derives them from there. Dates and hours that Meta does not store as sent are reported in `verification.notStoredAsSent`.
+- `meta_create_campaign` accepts the financial products and online gambling special ad categories with their countries, `spendCap`, `budgetSchedules` for high-demand periods and `iosSkadnetwork`, and refuses a campaign bid strategy without a campaign budget before any request. Ad sets accept spending limits, regional regulation identities, `campaign_attribution`, and Click to WhatsApp destinations checked against the Page's linked number; retired placements (Facebook video feeds, Instagram Explore and Shop, Messenger Stories) are refused with the field to remove.
+- Website and app creatives no longer accept `applink_treatment: "web_only"`, which Marketing API v26.0 refuses, and a deep link can carry the app's store identity. Partnership ad fields are validated before any request. A creative refused for a missing Instagram identity points to `meta_create_page_backed_instagram_account`.
+- A confirmed write that Meta refuses with a non-transient client error and no object ID is reported as `outcome: "rejected"`, including a security checkpoint answered with HTTP 200. A rate-limit refusal (codes 4, 17, 32, 613 and 80000 to 80014) returns `outcome: "rate_limited"` with `retryAt`, read from Meta's usage headers, and is never retried or recreated; the daily spending-limit refusal stays a conclusive refusal.
+- `meta_duplicate_adset` can recreate the ad set from its source in the same call when Meta conclusively refuses the native copy (`recreateIfRefused`). A created object is read back up to three times before the result is called uncertain, renames read the name back, and deletions read the status back. Image uploads made at the same moment to one account are sent in one request.
 
 **Earlier releases**
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 2.1.2 | November 8, 2026 | Maintainer metadata update |
 | 2.1.1 | October 26, 2026 | Zod 4 security update |
 | 2.1.0 | October 23, 2026 | Gateway sync and runtime security update |
 | 2.0.1 | September 23, 2026 | Public repository restored |
@@ -61,7 +78,7 @@ Requires **Node.js 22.23.4 or newer on the 22 line, 24.22.1 or newer on the 24 l
 This is a GitHub source release. npm and MCP Registry versions are published separately. The commands below select this exact version; unpinned `npx` examples later in this document select the version currently available on npm.
 
 ```bash
-git clone --branch v2.1.2 --depth 1 https://github.com/get-mcp-ads/meta-ads-mcp-server.git
+git clone --branch v2.2.0 --depth 1 https://github.com/get-mcp-ads/meta-ads-mcp-server.git
 cd meta-ads-mcp-server
 npm ci
 npm run build
@@ -75,8 +92,8 @@ Configure your MCP client to run `node` with the absolute path to `dist/cli.js` 
 
 | | |
 |---|---|
-| **42 read tools** | Campaigns, ad sets, ads, creatives, audiences, pixels, catalogs, Pages, Instagram, activity logs, A/B tests and lift studies |
-| **24 write tools** | Off by default. Status, budgets, schedules, renames, campaign creation. Each one **previews before it applies** |
+| **60 read tools** | Campaigns, ad sets, ads, creatives, audiences, pixels, catalogs, Pages, Instagram, activity logs, A/B tests and lift studies |
+| **56 write tools** | Off by default. Status, budgets, schedules, renames, campaign and ad creation, copies, deletions, catalogs, pixels. Each one **previews before it applies** |
 | **190 metrics** | Including derived ones computed client-side (ROAS, CPA, frequency, hook rate, attribution-window views) |
 | **56 breakdowns · 90 dimensions** | With a compatibility matrix that catches invalid combinations *before* they hit the API |
 | **7 resources** | Live catalogues the model can read: metrics, breakdowns, compatibility rules, 11 workflow recipes |
@@ -193,7 +210,7 @@ npm start
 | Variable | Default | Meaning |
 |---|---|---|
 | `META_ACCESS_TOKEN` | none | **Required.** Your Meta access token |
-| `META_ENABLE_WRITES` | *unset* | Set to `1` to register the 24 write tools |
+| `META_ENABLE_WRITES` | *unset* | Set to `1` to register the 56 write tools |
 | `META_API_VERSION` | `v26.0` | Graph API version. Override to pin another |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
@@ -242,8 +259,11 @@ Two further guardrails:
 | `meta_update_campaign_status` / `_adset_status` / `_ad_status` | Pause or reactivate |
 | `meta_update_campaign_budget` / `_adset_budget` | Daily or lifetime budget |
 | `meta_update_adset_schedule` | Start and end time |
+| `meta_update_campaign_schedule` | Start and end dates, set on each of the campaign's ad sets |
 | `meta_rename_campaign` / `_adset` / `_ad` / `_ad_account` | Name only |
 | `meta_create_campaign` | Creates a campaign, always `PAUSED` |
+| `meta_archive_ad` | Archives an ad; Meta cannot switch it back on |
+| `meta_delete_campaign` / `_adset` / `_ad` / `_ad_creative` | Deletes one object; Meta cannot restore it |
 
 ---
 
@@ -252,7 +272,7 @@ Two further guardrails:
 Every tool is listed below. See [server-card.json](server-card.json) for complete parameter and output schemas.
 
 <details>
-<summary><b>42 read tools</b></summary>
+<summary><b>60 read tools</b></summary>
 
 | Tool | Purpose |
 | --- | --- |
@@ -260,12 +280,13 @@ Every tool is listed below. See [server-card.json](server-card.json) for complet
 | `meta_get_business_assets` | Discover accessible Meta Business assets read-only: businesses, pages, Instagram accounts, pixels, and datasets when permissions allow. |
 | `meta_get_pages` | List accessible Facebook Pages with id, name, category, tasks, picture, and linked Instagram account references when available. |
 | `meta_get_instagram_accounts` | List Instagram accounts linked to accessible Pages, Business Manager assets, or an ad account when permissions allow. |
-| `meta_get_pixels` | List pixels and datasets from an ad account or Business Manager when accessible, returning actionable warnings for permission-limited edges. |
-| `meta_get_ad_activity` | Read ad account activity logs from /{ad_account_id}/activities with object, event, actor, timestamp, and extra_data fields. |
+| `meta_get_pixels` | List pixels (Meta datasets) from an ad account and from the Business that owns or shares them, with where each was found and whether each list is complete. |
+| `meta_get_ad_activity` | Read ad account activity logs from /{ad_account_id}/activities with object, object type, event, actor, application, timestamp in the account time zone, and extra_data fields. |
 | `meta_get_delivery_diagnostics` | Aggregate read-only delivery diagnostics across campaigns, ad sets, and ads using status/effective_status/issues_info where available plus simple delivery insights. |
 | `meta_get_creative_assets` | Return ad-linked creative media with actual ad names, collection covers, all carousel/flexible components, resolved image hashes and video URLs. |
 | `meta_get_audience_details` | Read detailed custom, saved, and lookalike audiences with pagination and rich fields where permissions allow. |
 | `meta_get_catalog_products` | Read Product Catalogs and Product Items when catalog access is available. |
+| `meta_get_product_set_products` | Page through the products of a product set or a whole catalog with price, sale price, availability and ad eligibility with Meta's issue labels. |
 | `meta_join_product_insights` | Query product-breakdown insights and enrich rows with Product Catalog metadata when catalog access is available. |
 | `meta_get_brand_safety_controls` | Read brand safety, suitability, placement, and context-control signals from ad account/ad set targeting and optional block-list edges. |
 | `meta_interpret_experiment_results` | Read and interpret A/B test or conversion lift study results with confidence guardrails, cells, objectives, and optional cell entities. |
@@ -289,7 +310,7 @@ Every tool is listed below. See [server-card.json](server-card.json) for complet
 | `meta_list_edge_raw` | List an allowlisted read-only Meta Graph edge with caller-selected flat fields, filters, and cursor pagination. |
 | `meta_get_insights_raw` | Query the Meta Insights edge with validated native field names, breakdowns, action breakdowns, attribution windows, filters, sort, summary, and pagination. |
 | `meta_search_targeting_options` | Search Meta's read-only targeting metadata for interests, validated interests, geographies, locales, countries, cities, regions, markets, or postal codes. |
-| `meta_get_ad_preview` | Get the read-only preview markup for an existing Meta ad in a requested placement format. |
+| `meta_get_ad_preview` | Preview an existing ad, or an ad creative, in one to four placements, with the iframe markup and the signed preview URL of each. |
 | `meta_list_ad_images` | List the ad account image library (/adimages): hash, name, dimensions, status, a permanent publicly served display URL (permalink_url), short-lived CDN URLs, and optionally the creatives using each image. |
 | `meta_list_ad_videos` | List the ad account video library (/advideos): title, duration, processing status, and publicly served thumbnails (preferred and largest sizes). |
 | `meta_get_video_sources` | Resolve fresh download URLs (source) and thumbnails for specific ad videos. |
@@ -298,11 +319,28 @@ Every tool is listed below. See [server-card.json](server-card.json) for complet
 | `meta_get_adset_configuration` | Read an existing ad set, its parent campaign budget/objective and account currency before preparing an edit or adding ads. |
 | `meta_get_promotable_apps` | List the apps this ad account can advertise, with their store URLs, to set up a website and app (cross-channel) ad set. |
 | `meta_get_catalog_batch_status` | Read the completion and per-item errors for a catalog batch handle. |
+| `meta_get_instant_experiences` | List the Instant Experiences (canvases) of a Page the selected ad account promotes, or read one with its elements and canvas_link. |
+| `meta_get_lead_forms` | List the instant forms (lead forms) of a Page the selected ad account promotes, or read one form configuration (questions, privacy policy, thank-you page). |
+| `meta_search_locations` | Find Meta targeting keys: places with type adgeolocation (countries, regions, cities, zips, for geo_locations) or languages with type adlocale (keys for locales). |
+| `meta_search_targeting` | Find Meta detailed targeting IDs for targeting.flexible_spec: interests by name (mode interests, Graph search type=adinterest), interests, behaviours and demographics by name (mode detailed, the ad account targeting search), every option of one category (mode browse: behaviors, demographics, life_events, industries, income, family_statuses, interests), suggestions next to known interests (mode sug. |
+| `meta_get_opportunity_score` | Read the opportunity score (0 to 100) of the ad account and the recommendations Meta generated for it: type, level, objects concerned, estimated lift, points gained and the Ads Manager link. |
+| `meta_get_auction_rankings` | Rank the ads of the ad account on Meta's three auction diagnostics (quality, engagement rate, conversion rate) against ads competing for the same audience, with their spend, and say where the account loses: creative quality, expected engagement or expected conversion. |
+| `meta_get_performance_trend` | Track how CPC, CPM, cost per result, ROAS, CTR and conversion rate move over a period, day by day or week by week, at account, campaign or ad set level, with totals compared with the previous period of the same length. |
+| `meta_detect_anomalies` | Detect unusual moves in Meta performance: compares the last days of each campaign (or the whole account) with its own daily baseline and lists the metrics that moved far beyond their usual variation (spend, results, CPM, CTR, CPC, cost per result, ROAS), most unusual first. |
+| `meta_get_advertiser_context` | Summarize the business context of the ad account to choose the right optimization goal: Business and currency, where the last 30 days of spend went by objective, what running ad sets optimize for, the conversion funnel from link clicks to purchases or leads, pixels and catalogs, and whether each optimization event has enough weekly volume for Meta's learning phase. |
+| `meta_get_catalogs` | List the product catalogs of the Business of the ad account (owned and shared), with vertical, product and feed counts, connected event sources, and which ones are ready for Advantage+ catalog (dynamic) ads, ranked. |
+| `meta_get_catalog_diagnostics` | Read the issues that limit a catalog's delivery: errors to fix, warnings and opportunities (missing or invalid attributes, image quality, policy, event source matching), with affected item counts and samples, plus the event match statistics that drive Advantage+ catalog ads health. |
+| `meta_get_catalog_feeds` | List the data sources and feeds of a catalog (schedule, product count, latest upload), or read one feed with its recent uploads, their errors and its transformation rules. |
+| `meta_get_catalog_event_sources` | Read the pixels and apps connected to a catalog and how well their events match its products (matched and unmatched content IDs by event and source), the signal Advantage+ catalog ads depend on. |
+| `meta_get_dataset_details` | Read the configuration of a pixel (dataset): automatic advanced matching and its fields, first-party cookie, data use setting, availability, last event, owning Business, Conversions API usage, and Meta's dynamic ads checks on its events. |
+| `meta_get_dataset_stats` | Read the event volume a pixel received, aggregated by event, device type, browser, host, URL, match keys, detection method or event source (browser or server), over a recent window. |
+| `meta_get_dataset_quality` | Read the quality of the events a pixel receives through the Conversions API, event by event: Event Match Quality score and the customer information keys that would raise it, event coverage versus the pixel, deduplication keys, data freshness, delay, value and currency issues, the additional conversions the Conversions API reports, and the ad sets that depend on each event. |
+| `meta_get_custom_conversions` | List the custom conversions of the ad account: rule, event type, pixel, default value, archive state and last time they fired. |
 
 </details>
 
 <details>
-<summary><b>24 write tools</b></summary>
+<summary><b>56 write tools</b></summary>
 
 Disabled by default. Calls preview unless explicitly confirmed. Check the configuration and exact schema before use.
 
@@ -332,6 +370,38 @@ Disabled by default. Calls preview unless explicitly confirmed. Check the config
 | `meta_rename_adset` | Rename a Meta ad set. |
 | `meta_rename_ad` | Rename a Meta ad. |
 | `meta_rename_ad_account` | Rename a Meta ad account. |
+| `meta_update_campaign_schedule` | Change a campaign's start and/or end date. |
+| `meta_copy_campaign` | Copy an existing campaign within the selected account, with its native objective, budget and bidding settings. |
+| `meta_copy_ad` | Copy an existing ad into an ad set of the selected account. |
+| `meta_create_flexible_ad` | Create a PAUSED ad in Meta's flexible ad format: up to 10 images and videos per group with several primary texts, headlines and descriptions, and Meta picks the format (single image, video or carousel) per placement and person. |
+| `meta_update_flexible_ad` | Replace the creative groups of an existing ad in the flexible ad format (images, videos, texts and call to action). |
+| `meta_create_lead_form` | Create an instant form (lead form) on a Page the selected ad account promotes, with a Page token from the connected user. |
+| `meta_upload_page_photo` | Upload an unpublished photo to a Page the selected ad account promotes, from an HTTPS image URL or base64 bytes (up to 5 MiB), with a Page token from the connected user. |
+| `meta_create_instant_experience_element` | Create one Instant Experience element (button, text, Page photo, account or Page video, product set, header, footer or carousel of earlier elements) on a Page the selected ad account promotes. |
+| `meta_create_instant_experience` | Create an Instant Experience (canvas) from existing element IDs, in order, on a Page the selected ad account promotes. |
+| `meta_create_page_backed_instagram_account` | Get or create the Page-backed Instagram account of a Page the selected ad account promotes, to run Instagram placements under that Page identity without an Instagram account. |
+| `meta_add_custom_audience_users` | Add people to a customer-list (CUSTOM) audience of the selected account. |
+| `meta_create_pixel` | Create the Meta Pixel (dataset) of the selected ad account, to measure website conversions. |
+| `meta_create_ad_study` | Create a Meta A/B test (split test) comparing 2 to 10 cells of campaigns or ad sets of this ad account, with each cell's share of the audience summing to 100. |
+| `meta_apply_recommendation` | Apply one Meta performance recommendation to the ad account, by its signature from meta_get_opportunity_score. |
+| `meta_create_catalog` | Create an empty product catalog owned by the Business of the selected ad account. |
+| `meta_update_catalog` | Rename a catalog or change its default and fallback images. |
+| `meta_delete_catalog` | Delete a catalog and its products. |
+| `meta_delete_catalog_items` | Delete up to 50 products from a catalog by retailer_id. |
+| `meta_delete_product_set` | Delete a product set. |
+| `meta_create_product_feed` | Create a feed in a catalog: a scheduled fetch of a file (CSV, TSV, XML or compressed), or an empty feed to upload to with meta_upload_product_feed. |
+| `meta_update_product_feed` | Rename a feed, change its schedules, default currency or deletion behaviour. |
+| `meta_delete_product_feed` | Delete a feed. |
+| `meta_upload_product_feed` | Ask Meta to fetch a feed file now, once. |
+| `meta_create_feed_rule` | Add a transformation rule to a feed: map a column to a Meta field, map values, change letter case, set a fallback or replace with a regular expression. |
+| `meta_connect_catalog_event_sources` | Connect pixels or apps to a catalog so their events match its products, as Advantage+ catalog ads require. |
+| `meta_update_dataset_settings` | Change the settings of a pixel (dataset): automatic advanced matching and its fields, first-party cookie, data use setting, or its name. |
+| `meta_create_custom_conversion` | Create a custom conversion on a pixel of the selected ad account: an event that only counts when it meets a rule (URL or event parameters), usable as an optimization event and in reports. |
+| `meta_archive_ad` | Archive a Meta ad: it stops counting against its ad set's 50 ads and stays readable, but Meta cannot switch it back on. |
+| `meta_delete_campaign` | Delete exactly one Meta campaign of this ad account (status DELETED). |
+| `meta_delete_adset` | Delete exactly one Meta ad set of this ad account (status DELETED). |
+| `meta_delete_ad` | Delete exactly one Meta ad of this ad account (status DELETED). |
+| `meta_delete_ad_creative` | Delete exactly one Meta ad creative of this ad account that no ad uses, for example one made for a draft. |
 
 </details>
 
