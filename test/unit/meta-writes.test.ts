@@ -89,7 +89,7 @@ it('reads parent campaign budget and currency for a complete ad set preflight',a
 it('explains a native Page access refusal without suggesting an unsafe retry',async()=>{
  overrides['POST:adcreatives']={error:{code:10,error_subcode:1341012,message:'Profile access refused'}};
  const result=await run('meta_create_adcreative',{...cases[3][1],confirm:true});
- expect(result.outcome).toBe('not_applied');expect(result.nextAction).toContain('Page');expect(result.retrySafe).toBe(false);
+ expect(result).toMatchObject({applied:false,outcome:'rejected',code:10,subcode:1341012});expect(result.nextAction).toContain('Page');expect(result.retrySafe).toBe(false);
 });
 
 it('reports native creative name differences without inventing a cause or retrying',async()=>{

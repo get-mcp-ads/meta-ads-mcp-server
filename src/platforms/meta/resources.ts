@@ -12,6 +12,23 @@ const READ_ONLY_TOOLS = [
   "meta_get_adset_configuration",
   "meta_get_promotable_apps",
   "meta_get_catalog_batch_status",
+  "meta_get_instant_experiences",
+  "meta_get_lead_forms",
+  "meta_search_locations",
+  "meta_search_targeting",
+  "meta_get_opportunity_score",
+  "meta_get_auction_rankings",
+  "meta_get_performance_trend",
+  "meta_detect_anomalies",
+  "meta_get_advertiser_context",
+  "meta_get_catalogs",
+  "meta_get_catalog_diagnostics",
+  "meta_get_catalog_feeds",
+  "meta_get_catalog_event_sources",
+  "meta_get_dataset_details",
+  "meta_get_dataset_stats",
+  "meta_get_dataset_quality",
+  "meta_get_custom_conversions",
   "meta_health_check",
   "meta_list_ad_accounts",
   "meta_get_account_details",
@@ -332,7 +349,7 @@ export function registerMetaResources(server: McpServer, enableWrites = false): 
     "meta://app-review",
     {
       app_review_positioning: enableWrites
-        ? "Write tools are enabled on this instance. It reads Meta Ads entities and can also update campaign, ad set and ad status, budgets, schedules and names, and create paused campaigns. Every write returns a preview and applies only when the caller repeats the call with confirm: true."
+        ? "Write tools are enabled on this instance. It reads Meta Ads entities and can also update campaign, ad set and ad status, budgets, schedules and names, create paused campaigns, ad sets, creatives and ads, manage catalogs, pixels and audiences, and archive or delete one object at a time. Every write returns a preview and applies only when the caller repeats the call with confirm: true."
         : "This instance is read-only and does not create, update, pause, delete, or mutate Meta Ads entities. Write tools exist but are disabled unless META_ENABLE_WRITES is set.",
       writes_enabled: enableWrites,
       minimum_scope_for_ads_reporting: "ads_read",

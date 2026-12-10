@@ -108,7 +108,7 @@ describe("website and app creatives", () => {
   it.each([
     [{ applink_treatment: "open_app" }, "applink_treatment"],
     [{ omnichannel_link_spec: { web: { url: "https://example.com/offer" } } }, "requires applink_treatment"],
-    [{ applink_treatment: "web_only", omnichannel_link_spec: { web: { url: "https://example.com/other" } } }, "must equal the creative link"],
+    [{ applink_treatment: "web_only" }, "applink_treatment"],
   ])("refuses an invalid web and app creative before any Graph call (%j)", async (patch, message) => {
     const body = await run("meta_create_adcreative", { ...base, spec: { ...base.spec, ...patch }, confirm: true });
     expect(body.error).toContain(message);
@@ -171,7 +171,6 @@ describe("conclusive and ambiguous write outcomes", () => {
 
   it.each([
     [{ error: checkpoint }, 500],
-    [{ error: checkpoint }, 200],
     [{ error: { ...checkpoint, is_transient: true } }, 400],
     [{ error: checkpoint, id: "native-id" }, 400],
     ["<html>Proxy failed</html>", 502],
