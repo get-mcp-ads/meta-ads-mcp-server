@@ -83,9 +83,9 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
   const version = config.apiVersion || "v26.0";
   const graph = (path: string) => `https://graph.facebook.com/${version}/${path}`;
 
-  const statusTool = (nom: string, target: "campaign" | "ad set" | "ad", param: string) =>
+  const statusTool = (toolName: string, target: "campaign" | "ad set" | "ad", param: string) =>
     c.tool(
-      nom,
+      toolName,
       `Pause or reactivate a Meta ${target}. Previews by default: without confirm: true, ` +
         `the tool describes the change without applying it.`,
       {
@@ -97,7 +97,7 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
       async (a) => {
         const id = String(a[param]);
         const { status, confirm } = a as Record<string, string | boolean>;
-        if (!confirm) return preview(nom, { target: id, newStatus: status });
+        if (!confirm) return preview(toolName, { target: id, newStatus: status });
         const result = await request(
           graph(id),
           {
@@ -108,7 +108,7 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
           `Meta ${target} status`,
           config.accessToken,
         );
-        return ok({ applied: true, action: nom, result: result });
+        return ok({ applied: true, action: toolName, result: result });
       },
     );
 
@@ -147,9 +147,9 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
     },
   );
 
-  const deleteTool = (nom: string, target: "campaign" | "ad set" | "ad", param: string, contents: string) =>
+  const deleteTool = (toolName: string, target: "campaign" | "ad set" | "ad", param: string, contents: string) =>
     c.tool(
-      nom,
+      toolName,
       `Delete exactly one Meta ${target} of this ad account (status DELETED). Meta cannot restore it${contents}; ` +
         `pausing (PAUSED) or archiving is the reversible choice. Ownership is read first. Apply only after the person ` +
         `explicitly asked for this deletion. Previews by default: without confirm: true, ` +
@@ -161,7 +161,7 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
       },
       async (a) => {
         const id = String(a[param]);
-        if (!a.confirm) return preview(nom, { target: id, newStatus: "DELETED", irreversible: true });
+        if (!a.confirm) return preview(toolName, { target: id, newStatus: "DELETED", irreversible: true });
         const result = await request(
           graph(id),
           {
@@ -181,7 +181,7 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
         } catch {
           verification = { confirmed: false, read: "failed" };
         }
-        return ok({ applied: true, action: nom, result, verification });
+        return ok({ applied: true, action: toolName, result, verification });
       },
     );
 
@@ -224,9 +224,9 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
     },
   );
 
-  const renameTool = (nom: string, target: "campaign" | "ad set" | "ad", param: string) =>
+  const renameTool = (toolName: string, target: "campaign" | "ad set" | "ad", param: string) =>
     c.tool(
-      nom,
+      toolName,
       `Rename a Meta ${target}. The name is the only thing that changes. Previews by default.`,
       {
         [param]: z.string().describe(`${target} ID.`),
@@ -237,7 +237,7 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
       async (a) => {
         const id = String(a[param]);
         const { name, confirm } = a as Record<string, string | boolean>;
-        if (!confirm) return preview(nom, { target: id, newName: name });
+        if (!confirm) return preview(toolName, { target: id, newName: name });
         const result = await request(
           graph(id),
           {
@@ -255,7 +255,7 @@ export function registerMetaWrites(c: Collector, config: Record<string, string>)
             ? { confirmed: false, message: "The rename returned success, but its readback failed. Read the name before renaming again." }
             : { id: read.id, name: read.name, confirmed: String(read.id) === id && read.name === name };
         } catch { verification = { confirmed: false, message: "The rename returned success, but its readback failed. Read the name before renaming again." }; }
-        return ok({ applied: true, action: nom, result, verification });
+        return ok({ applied: true, action: toolName, result, verification });
       },
     );
 

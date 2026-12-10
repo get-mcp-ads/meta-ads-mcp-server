@@ -3436,9 +3436,9 @@ For purchases, leads or conversion analysis, request actions (and action_values 
           after: cursor,
           summary: "total_count",
           title: titleFilter,
-          // Vérifié en live (Graph v26.0) : minlength/maxlength s'expriment en
-          // millisecondes malgré une doc muette; en secondes, maxlength=120
-          // élimine silencieusement toutes les vidéos.
+          // Checked live (Graph v26.0): minlength/maxlength are in
+          // milliseconds although the docs do not say so; in seconds,
+          // maxlength=120 silently drops every video.
           minlength: typeof minLengthSeconds === "number" ? Math.floor(minLengthSeconds * 1000) : undefined,
           maxlength: typeof maxLengthSeconds === "number" ? Math.ceil(maxLengthSeconds * 1000) : undefined,
         }),
@@ -3481,9 +3481,9 @@ For purchases, leads or conversion analysis, request actions (and action_values 
     async ({ adAccountId, videoIds, pageId: owningPageId }) => {
       void adAccountId;
       const warnings: MetaWarning[] = [];
-      // Le paramètre batch `?ids=` est déprécié depuis Graph v26.0 (code 100) :
-      // chaque vidéo se lit sur son propre nœud, d'où le plafond de 10 par appel
-      // (le Worker est limité à 50 sous-requêtes par invocation).
+      // The batch `?ids=` parameter is deprecated since Graph v26.0 (code 100):
+      // each video is read on its own node, hence the cap of 10 per call
+      // (the Worker is limited to 50 subrequests per invocation).
       const maxIdsPerCall = 10;
       const requested = Array.isArray(videoIds) ? [...new Set(videoIds.map(String).filter(Boolean))] : [];
       const ids = requested.slice(0, maxIdsPerCall);
@@ -3520,9 +3520,9 @@ For purchases, leads or conversion analysis, request actions (and action_values 
         else if (owningPageId) fetched.push({id:videoId});
       }
 
-      // Vérifié en live : une vidéo hébergée par une Page (post boosté…) ne
-      // livre pas `source` au token du compte, mais le token de la Page :
-      // dérivable du même token quand il administre la Page; le livre.
+      // Checked live: a video hosted by a Page (boosted post, etc.) does not
+      // return `source` to the account token, but the Page token does. It
+      // can be derived from the same token when that token manages the Page.
       const pageClients = new Map<string, MetaClient | null>();
       for (const video of fetched) {
         if (typeof video.source === "string") continue;
