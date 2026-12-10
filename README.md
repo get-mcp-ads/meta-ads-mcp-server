@@ -49,6 +49,7 @@ Run locally with your own platform credentials and a client that supports stdio 
 - Website and app creatives no longer accept `applink_treatment: "web_only"`, which Marketing API v26.0 refuses, and a deep link can carry the app's store identity. Partnership ad fields are validated before any request. A creative refused for a missing Instagram identity points to `meta_create_page_backed_instagram_account`.
 - A confirmed write that Meta refuses with a non-transient client error and no object ID is reported as `outcome: "rejected"`, including a security checkpoint answered with HTTP 200. A rate-limit refusal (codes 4, 17, 32, 613 and 80000 to 80014) returns `outcome: "rate_limited"` with `retryAt`, read from Meta's usage headers, and is never retried or recreated; the daily spending-limit refusal stays a conclusive refusal.
 - `meta_duplicate_adset` can recreate the ad set from its source in the same call when Meta conclusively refuses the native copy (`recreateIfRefused`). A created object is read back up to three times before the result is called uncertain, renames read the name back, and deletions read the status back. Image uploads made at the same moment to one account are sent in one request.
+- Update the lockfile to `hono` 4.13.24, `@hono/node-server` 2.1.11 and `cross-spawn` 7.1.2, which fix the advisories GHSA-ghv9-86vm-4v8m, GHSA-jpvv-r467-5p4w and GHSA-4m76-xfj5-7975 among others. `npm audit --omit=dev` reports no vulnerability again.
 
 **Earlier releases**
 
