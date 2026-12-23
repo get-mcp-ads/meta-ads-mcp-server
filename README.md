@@ -11,6 +11,8 @@ Compare campaign performance, inspect delivery and prepare changes from your MCP
 [![Smithery](https://smithery.ai/badge/getmcpads/getmcpads-meta-ads)](https://smithery.ai/servers/getmcpads/getmcpads-meta-ads)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-22.23.4%2B%20%7C%2024.22.1%2B%20%7C%2026.12.1%2B-brightgreen.svg)](package.json)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-get-mcp-ads-meta-ads-mcp-server-99628c24/badge.svg)](https://www.tensorblock.co/mcp/servers/github-get-mcp-ads-meta-ads-mcp-server-99628c24)
+
 
 [Watch the film](https://www.getmcpads.com/home/film/get-mcp-ads-brand-film-1080p.mp4) · [What's new](#whats-new) · [Install](#install-this-release) · [Tool reference](#tools) · [Try hosted getmcpads](https://www.getmcpads.com/tools/meta-ads?utm_source=github&utm_medium=readme&utm_campaign=meta-ads)
 
